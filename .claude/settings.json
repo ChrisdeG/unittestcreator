@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/Users/chris/Mendix/ExtensionUnitTestApp//**)",
+      "Bash(npm install *)",
+      "Read(//c/Users/chris/Mendix/ExtensionMicroflowCreator/microflowcreator/src/main/**)",
+      "Read(//c/Users/chris/Mendix/ExtensionMicroflowCreator/microflowcreator/**)",
+      "Read(//c/Users/chris/.claude/projects/c--Users-chris-Mendix-ExtensionUnittestCreator-unittestcreator/memory/**)"
+    ]
+  }
+}
