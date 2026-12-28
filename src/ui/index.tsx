@@ -3,9 +3,10 @@ import { createRoot } from "react-dom/client";
 import { IComponent, getStudioProApi } from "@mendix/extensions-api";
 import type {
     TestPreviewData, ObjectData,
-    MainToUiMessage, UiToMainMessage, AttributeValue,
+    MainToUiMessage, UiToMainMessage, AttributeValue, FakerConfig,
 } from "../shared/types";
 import { parseGherkin, applyGherkinToPreview } from "../shared/gherkin";
+import { randomValueExpression, randomPrimitiveExpression } from "../shared/faker-values";
 import {
     DATETIME_TOKEN_GROUPS, isDateTimeToken, isDateTimeLiteral,
     dateTimeLiteral, dateTimeLiteralToInputValue, inputValueToDateTimeLiteral,
@@ -51,6 +52,8 @@ function getStyles(theme: Theme) {
         muted: { color: mutedFg, fontSize: "12px" } as React.CSSProperties,
         errorBox: { background: errorBg, border: `1px solid ${errorBorder}`, borderRadius: "3px", padding: "8px 12px", marginTop: "12px", fontSize: "12px", color: errorBorder } as React.CSSProperties,
         errorText: { color: errorBorder, fontSize: "11px", marginTop: "2px" } as React.CSSProperties,
+        btnRegen: { padding: "2px 6px", cursor: "pointer", border: `1px solid ${btnBorder}`, borderRadius: "3px", background: btnBg, color: mutedFg, fontSize: "11px", lineHeight: 1, flexShrink: 0, title: "Regenerate random value" } as React.CSSProperties,
+        textarea: { width: "100%", boxSizing: "border-box" as const, padding: "4px 6px", border: `1px solid ${inputBorder}`, fontSize: "12px", background: inputBg, color: fg, fontFamily: "Consolas, monospace", resize: "vertical" as const, minHeight: "28px", overflow: "hidden" } as React.CSSProperties,
     };
 }
 
@@ -64,6 +67,7 @@ function isMendixExpression(value: string): boolean {
 function validateAttrValue(value: string, typeName: string): string | null {
     if (value.trim() === "") return "Value is required";
     if (isMendixExpression(value)) return null;
+    if (value.trim() === "empty" && typeName !== "DomainModels$BooleanAttributeType") return null;
 
     switch (typeName) {
         case "DomainModels$StringAttributeType":
@@ -85,10 +89,8 @@ function validateAttrValue(value: string, typeName: string): string | null {
                 return "Must be true or false";
             return null;
         case "DomainModels$DateTimeAttributeType":
-            // Accept Mendix date tokens and expressions
             return null;
         default:
-            // Unknown type or empty typeName (from parsed microflows) — no validation
             return null;
     }
 }
@@ -96,6 +98,7 @@ function validateAttrValue(value: string, typeName: string): string | null {
 function validatePrimitiveValue(value: string, kind: string): string | null {
     if (value.trim() === "") return "Value is required";
     if (isMendixExpression(value)) return null;
+    if (value.trim() === "empty" && kind !== "Boolean") return null;
 
     switch (kind) {
         case "String":
@@ -111,6 +114,8 @@ function validatePrimitiveValue(value: string, kind: string): string | null {
         case "Boolean":
             if (value.trim() !== "true" && value.trim() !== "false") return "Must be true or false";
             return null;
+        case "Enumeration":
+            return null;
         default:
             return null;
     }
@@ -123,14 +128,16 @@ function validateRequired(value: string, label: string): string | null {
 function collectErrors(data: TestPreviewData): string[] {
     const errors: string[] = [];
 
-    const r1 = validateRequired(data.testName, "Test name");
-    if (r1) errors.push(r1);
     const r2 = validateRequired(data.utName, "Unit test name");
     if (r2) errors.push(r2);
-    const r3 = validateRequired(data.assertExpression, "Assert expression");
-    if (r3) errors.push(r3);
-    const r4 = validateRequired(data.assertMessage, "FailureMessage");
-    if (r4) errors.push(r4);
+    for (let i = 0; i < data.assertions.length; i++) {
+        const a = data.assertions[i];
+        const label = data.assertions.length === 1 ? "" : ` ${i + 1}`;
+        const r3 = validateRequired(a.expression, `Assert${label} expression`);
+        if (r3) errors.push(r3);
+        const r4 = validateRequired(a.message, `Assert${label} failure message`);
+        if (r4) errors.push(r4);
+    }
 
     for (const obj of data.objects) {
         for (const attr of obj.attributes) {
@@ -224,11 +231,47 @@ function DateTimeField({ value, onChange, s }: {
     );
 }
 
+// ─── Auto-expanding textarea ───────────────────────────────────────────────
+
+function AutoTextArea({ value, onChange, onBlur, style, errorStyle, placeholder }: {
+    value: string;
+    onChange: (newValue: string) => void;
+    onBlur?: () => void;
+    style: React.CSSProperties;
+    errorStyle?: React.CSSProperties;
+    placeholder?: string;
+}) {
+    const ref = React.useRef<HTMLTextAreaElement>(null);
+    const hasError = value.trim() === "" && errorStyle;
+
+    React.useEffect(() => {
+        const el = ref.current;
+        if (el) {
+            el.style.height = "auto";
+            el.style.height = el.scrollHeight + "px";
+        }
+    }, [value]);
+
+    return (
+        <textarea
+            ref={ref}
+            style={{ ...style, ...(hasError ? errorStyle : {}) }}
+            value={value}
+            onChange={e => onChange(e.target.value)}
+            onBlur={onBlur}
+            placeholder={placeholder}
+            rows={1}
+        />
+    );
+}
+
 // ─── Attribute table for an object ──────────────────────────────────────────
 
-function AttributeTable({ attributes, onChange, s }: {
+function AttributeTable({ attributes, onChange, onRegenerate, onFakerConfig, s }: {
     attributes: AttributeValue[];
     onChange: (idx: number, newValue: string) => void;
+    onRegenerate: (idx: number) => void;
+    onFakerConfig?: (idx: number, config: FakerConfig | undefined) => void;
     s: ReturnType<typeof getStyles>;
 }) {
     const settable = attributes.filter(a => a.value !== null);
@@ -238,9 +281,10 @@ function AttributeTable({ attributes, onChange, s }: {
         <table style={s.table}>
             <thead>
                 <tr>
-                    <th style={{ ...s.th, width: "30%" }}>Attribute</th>
-                    <th style={{ ...s.th, width: "20%" }}>Type</th>
+                    <th style={{ ...s.th, width: "28%" }}>Attribute</th>
+                    <th style={{ ...s.th, width: "18%" }}>Type</th>
                     <th style={s.th}>Value</th>
+                    <th style={{ ...s.th, width: "32px", textAlign: "center" }}></th>
                 </tr>
             </thead>
             <tbody>
@@ -258,7 +302,7 @@ function AttributeTable({ attributes, onChange, s }: {
                                         value={attr.value ?? "empty"}
                                         onChange={e => onChange(i, e.target.value)}
                                     >
-                                        <option value="empty"></option>
+                                        <option value="empty">empty</option>
                                         {attr.enumerationValues.map(ev => (
                                             <option key={ev} value={ev}>{ev.split(".").pop()}</option>
                                         ))}
@@ -297,6 +341,21 @@ function AttributeTable({ attributes, onChange, s }: {
                                 )}
                                 {error && !attr.enumerationValues?.length && attr.typeName !== "DomainModels$BooleanAttributeType" && <div style={s.errorText}>{error}</div>}
                             </td>
+                            <td style={{ ...s.td, textAlign: "center", padding: "4px 2px", whiteSpace: "nowrap" }}>
+                                <button
+                                    style={s.btnRegen}
+                                    onClick={() => onRegenerate(i)}
+                                    title="Regenerate random value"
+                                >&#x21bb;</button>
+                                {onFakerConfig && (
+                                    <FakerConfigPopover
+                                        config={attr.fakerConfig}
+                                        typeName={attr.typeName}
+                                        onChange={cfg => onFakerConfig(i, cfg)}
+                                        s={s}
+                                    />
+                                )}
+                            </td>
                         </tr>
                     );
                 })}
@@ -311,23 +370,178 @@ function friendlyType(typeName: string): string {
         .replace("AttributeType", "");
 }
 
+function primKindToTypeName(kind: string): string {
+    const map: Record<string, string> = {
+        String: "DomainModels$StringAttributeType",
+        Integer: "DomainModels$IntegerAttributeType",
+        Decimal: "DomainModels$DecimalAttributeType",
+        Boolean: "DomainModels$BooleanAttributeType",
+        DateTime: "DomainModels$DateTimeAttributeType",
+    };
+    return map[kind] ?? "";
+}
+
+// ─── Faker config popover (#8) ──────────────────────────────────────────────
+
+function FakerConfigPopover({ config, typeName, onChange, s }: {
+    config: FakerConfig | undefined;
+    typeName: string;
+    onChange: (cfg: FakerConfig | undefined) => void;
+    s: ReturnType<typeof getStyles>;
+}) {
+    const [open, setOpen] = useState(false);
+    const isString = typeName.includes("String") || typeName.includes("Hashed");
+    const isNumeric = typeName.includes("Integer") || typeName.includes("Long") || typeName.includes("Decimal");
+    const isDecimal = typeName.includes("Decimal");
+
+    if (!isString && !isNumeric) return null;
+
+    const cfg = config ?? {};
+    const update = (patch: Partial<FakerConfig>) => {
+        const next = { ...cfg, ...patch };
+        const hasValues = next.stringLength || next.minValue !== undefined || next.maxValue !== undefined || next.fractionDigits !== undefined;
+        onChange(hasValues ? next : undefined);
+    };
+    const hasConfig = config && (config.stringLength || config.minValue !== undefined || config.maxValue !== undefined || config.fractionDigits !== undefined);
+
+    return (
+        <span style={{ position: "relative", display: "inline-block" }}>
+            <button
+                style={{ ...s.btnRegen, fontSize: "10px", color: hasConfig ? "#0595DB" : undefined }}
+                onClick={() => setOpen(p => !p)}
+                title="Configure random value generation"
+            >&#x2699;</button>
+            {open && (
+                <div style={{ position: "absolute", right: 0, top: "100%", zIndex: 10, background: s.container.background, border: `1px solid ${s.th.background}`, borderRadius: "4px", padding: "8px", minWidth: "180px", boxShadow: "0 2px 8px rgba(0,0,0,0.2)" }}>
+                    <div style={{ fontSize: "11px", fontWeight: 600, marginBottom: "6px" }}>Faker options</div>
+                    {isString && (
+                        <label style={{ display: "block", fontSize: "11px", marginBottom: "4px" }}>
+                            String length
+                            <input type="number" min={1} max={1000} style={{ ...s.input, width: "60px", marginLeft: "6px" }}
+                                value={cfg.stringLength ?? ""}
+                                onChange={e => update({ stringLength: e.target.value ? Number(e.target.value) : undefined })}
+                                placeholder="auto" />
+                        </label>
+                    )}
+                    {isNumeric && (
+                        <>
+                            <label style={{ display: "block", fontSize: "11px", marginBottom: "4px" }}>
+                                Min
+                                <input type="number" style={{ ...s.input, width: "80px", marginLeft: "6px" }}
+                                    value={cfg.minValue ?? ""}
+                                    onChange={e => update({ minValue: e.target.value ? Number(e.target.value) : undefined })}
+                                    placeholder="auto" />
+                            </label>
+                            <label style={{ display: "block", fontSize: "11px", marginBottom: "4px" }}>
+                                Max
+                                <input type="number" style={{ ...s.input, width: "80px", marginLeft: "6px" }}
+                                    value={cfg.maxValue ?? ""}
+                                    onChange={e => update({ maxValue: e.target.value ? Number(e.target.value) : undefined })}
+                                    placeholder="auto" />
+                            </label>
+                        </>
+                    )}
+                    {isDecimal && (
+                        <label style={{ display: "block", fontSize: "11px", marginBottom: "4px" }}>
+                            Decimals
+                            <input type="number" min={0} max={10} style={{ ...s.input, width: "50px", marginLeft: "6px" }}
+                                value={cfg.fractionDigits ?? ""}
+                                onChange={e => update({ fractionDigits: e.target.value ? Number(e.target.value) : undefined })}
+                                placeholder="2" />
+                        </label>
+                    )}
+                    {hasConfig && (
+                        <button style={{ ...s.btn, fontSize: "10px", marginTop: "4px", padding: "2px 6px" }}
+                            onClick={() => { onChange(undefined); setOpen(false); }}>
+                            Reset to defaults
+                        </button>
+                    )}
+                </div>
+            )}
+        </span>
+    );
+}
+
+// ─── Assertion template helpers (#7) ────────────────────────────────────────
+
+function AssertionTemplates({ returnTypeKind, s, onInsert }: {
+    returnTypeKind: string;
+    s: ReturnType<typeof getStyles>;
+    onInsert: (expression: string, message: string) => void;
+}) {
+    const templates: Array<{ label: string; expr: string; msg: string }> = [];
+
+    if (returnTypeKind === "Object") {
+        templates.push({ label: "Result not empty", expr: "$Result != empty", msg: "'Expected result object to not be empty'" });
+    }
+    if (returnTypeKind === "List") {
+        templates.push(
+            { label: "List not empty", expr: "length($Result) > 0", msg: "'Expected result list to not be empty'" },
+            { label: "List has N items", expr: "length($Result) = 1", msg: "'Expected result list to have 1 item'" },
+            { label: "First item attr", expr: "head($Result)/Attribute = 'expected'", msg: "'Expected first item attribute to match'" },
+        );
+    }
+    if (returnTypeKind === "Boolean") {
+        templates.push(
+            { label: "Result is true", expr: "$Result", msg: "'Expected result to be true'" },
+            { label: "Result is false", expr: "not($Result)", msg: "'Expected result to be false'" },
+        );
+    }
+    if (returnTypeKind === "String") {
+        templates.push(
+            { label: "Result not empty", expr: "$Result != ''", msg: "'Expected result string to not be empty'" },
+        );
+    }
+    if (returnTypeKind === "Integer" || returnTypeKind === "Decimal") {
+        templates.push(
+            { label: "Result > 0", expr: "$Result > 0", msg: "'Expected result to be greater than 0'" },
+        );
+    }
+    if (templates.length === 0) return null;
+
+    return (
+        <div style={{ marginBottom: "8px", display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
+            <span style={{ ...s.muted, fontSize: "11px", marginRight: "4px" }}>Quick add:</span>
+            {templates.map((t, i) => (
+                <button
+                    key={i}
+                    style={{ ...s.btn, padding: "2px 8px", fontSize: "11px" }}
+                    onClick={() => onInsert(t.expr, t.msg)}
+                    title={t.expr}
+                >
+                    {t.label}
+                </button>
+            ))}
+        </div>
+    );
+}
+
 // ─── Main preview component ─────────────────────────────────────────────────
 
-function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onRegisterReset }: {
+function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onRegisterCompletion }: {
     initial: TestPreviewData;
     theme: Theme;
     onCreateMicroflows: (data: TestPreviewData) => void;
     onSaveExisting: (data: TestPreviewData) => void;
-    onRegisterReset: (fn: () => void) => void;
+    onRegisterCompletion: (fn: (createdUtId?: string, createdUtName?: string) => void) => void;
 }) {
     const s = useMemo(() => getStyles(theme), [theme]);
     const [data, setData] = useState<TestPreviewData>(initial);
     const [busy, setBusy] = useState(false);
 
-    // Register the reset callback so main can reset busy state on completion
     React.useEffect(() => {
-        onRegisterReset(() => setBusy(false));
-    }, [onRegisterReset]);
+        onRegisterCompletion((createdUtId, createdUtName) => {
+            setBusy(false);
+            if (createdUtId) {
+                setData(prev => ({
+                    ...prev,
+                    editMode: true,
+                    existingUtId: createdUtId,
+                    utName: createdUtName ?? prev.utName,
+                }));
+            }
+        });
+    }, [onRegisterCompletion]);
 
     const updateObject = useCallback((objIdx: number, attrIdx: number, value: string) => {
         setData(prev => {
@@ -356,8 +570,12 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
             const lists = [...prev.lists];
             const list = lists[listIdx];
             const newIndex = list.items.length + 1;
-            // Generate new item from template with fresh random values
-            const newAttrs: AttributeValue[] = list.templateAttributes.map(ta => ({ ...ta }));
+            const newAttrs: AttributeValue[] = list.templateAttributes.map(ta => ({
+                ...ta,
+                value: ta.value !== null
+                    ? randomValueExpression({ name: ta.name, typeName: ta.typeName, enumerationValues: ta.enumerationValues }) ?? ta.value
+                    : null,
+            }));
             const newItem: ObjectData = {
                 variableName: `New${list.entityName}_${newIndex}`,
                 entityQualifiedName: list.entityQualifiedName,
@@ -386,8 +604,158 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
         });
     }, []);
 
+    const updateObjectFakerConfig = useCallback((objIdx: number, attrIdx: number, config: FakerConfig | undefined) => {
+        setData(prev => {
+            const objects = [...prev.objects];
+            const attrs = [...objects[objIdx].attributes];
+            attrs[attrIdx] = { ...attrs[attrIdx], fakerConfig: config };
+            objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+            return { ...prev, objects };
+        });
+    }, []);
+
+    const updateListItemFakerConfig = useCallback((listIdx: number, itemIdx: number, attrIdx: number, config: FakerConfig | undefined) => {
+        setData(prev => {
+            const lists = [...prev.lists];
+            const items = [...lists[listIdx].items];
+            const attrs = [...items[itemIdx].attributes];
+            attrs[attrIdx] = { ...attrs[attrIdx], fakerConfig: config };
+            items[itemIdx] = { ...items[itemIdx], attributes: attrs };
+            lists[listIdx] = { ...lists[listIdx], items };
+            return { ...prev, lists };
+        });
+    }, []);
+
+    const updatePrimitiveFakerConfig = useCallback((primIdx: number, config: FakerConfig | undefined) => {
+        setData(prev => {
+            const primitives = [...prev.primitives];
+            primitives[primIdx] = { ...primitives[primIdx], fakerConfig: config };
+            return { ...prev, primitives };
+        });
+    }, []);
+
+    const regenObjectAttr = useCallback((objIdx: number, attrIdx: number) => {
+        setData(prev => {
+            const objects = [...prev.objects];
+            const attrs = [...objects[objIdx].attributes];
+            const attr = attrs[attrIdx];
+            const newValue = randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig });
+            if (newValue !== null) attrs[attrIdx] = { ...attr, value: newValue };
+            objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+            return { ...prev, objects };
+        });
+    }, []);
+
+    const regenAllObjectAttrs = useCallback((objIdx: number) => {
+        setData(prev => {
+            const objects = [...prev.objects];
+            const attrs = objects[objIdx].attributes.map(attr =>
+                attr.value !== null
+                    ? { ...attr, value: randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig }) ?? attr.value }
+                    : attr
+            );
+            objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+            return { ...prev, objects };
+        });
+    }, []);
+
+    const regenListItemAttr = useCallback((listIdx: number, itemIdx: number, attrIdx: number) => {
+        setData(prev => {
+            const lists = [...prev.lists];
+            const items = [...lists[listIdx].items];
+            const attrs = [...items[itemIdx].attributes];
+            const attr = attrs[attrIdx];
+            const newValue = randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig });
+            if (newValue !== null) attrs[attrIdx] = { ...attr, value: newValue };
+            items[itemIdx] = { ...items[itemIdx], attributes: attrs };
+            lists[listIdx] = { ...lists[listIdx], items };
+            return { ...prev, lists };
+        });
+    }, []);
+
+    const regenPrimitive = useCallback((primIdx: number) => {
+        setData(prev => {
+            const primitives = [...prev.primitives];
+            const prim = primitives[primIdx];
+            if (prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0) {
+                const newValue = prim.enumerationValues[Math.floor(Math.random() * prim.enumerationValues.length)];
+                primitives[primIdx] = { ...prim, value: newValue };
+            } else {
+                primitives[primIdx] = { ...prim, value: randomPrimitiveExpression(prim.kind, prim.variableName, prim.fakerConfig) };
+            }
+            return { ...prev, primitives };
+        });
+    }, []);
+
+    const regenAllPrimitives = useCallback(() => {
+        setData(prev => {
+            const primitives = prev.primitives.map(prim => {
+                if (prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0) {
+                    return { ...prim, value: prim.enumerationValues[Math.floor(Math.random() * prim.enumerationValues.length)] };
+                }
+                return { ...prim, value: randomPrimitiveExpression(prim.kind, prim.variableName, prim.fakerConfig) };
+            });
+            return { ...prev, primitives };
+        });
+    }, []);
+
     const updateField = useCallback(<K extends keyof TestPreviewData>(key: K, value: TestPreviewData[K]) => {
         setData(prev => ({ ...prev, [key]: value }));
+    }, []);
+
+    const updateAssertion = useCallback(<K extends keyof TestPreviewData["assertions"][0]>(idx: number, key: K, value: TestPreviewData["assertions"][0][K]) => {
+        setData(prev => {
+            const assertions = [...prev.assertions];
+            assertions[idx] = { ...assertions[idx], [key]: value };
+            return { ...prev, assertions };
+        });
+    }, []);
+
+    const addAssertion = useCallback(() => {
+        setData(prev => ({
+            ...prev,
+            assertions: [...prev.assertions, { expression: "", message: "'Assertion failed'", stopOnFailure: false }],
+        }));
+    }, []);
+
+    const removeAssertion = useCallback((idx: number) => {
+        setData(prev => ({
+            ...prev,
+            assertions: prev.assertions.filter((_, i) => i !== idx),
+        }));
+    }, []);
+
+    const moveAssertion = useCallback((idx: number, direction: -1 | 1) => {
+        setData(prev => {
+            const assertions = [...prev.assertions];
+            const target = idx + direction;
+            if (target < 0 || target >= assertions.length) return prev;
+            [assertions[idx], assertions[target]] = [assertions[target], assertions[idx]];
+            return { ...prev, assertions };
+        });
+    }, []);
+
+    const applyParameterChanges = useCallback(() => {
+        setData(prev => {
+            if (!prev.parameterChanges) return prev;
+            let next = { ...prev };
+            const removedParams = new Set<string>();
+            for (const change of prev.parameterChanges) {
+                if (change.type === "added") {
+                    if (change.addedObject) next.objects = [...next.objects, change.addedObject];
+                    if (change.addedList) next.lists = [...next.lists, change.addedList];
+                    if (change.addedPrimitive) next.primitives = [...next.primitives, change.addedPrimitive];
+                    if (change.addedMapping) next.parameterMappings = [...next.parameterMappings, change.addedMapping];
+                } else {
+                    removedParams.add(change.paramName);
+                }
+            }
+            if (removedParams.size > 0) {
+                next.parameterMappings = next.parameterMappings.filter(m => !removedParams.has(m.paramName));
+            }
+            next.parameterChanges = undefined;
+            return next;
+        });
     }, []);
 
     const [gherkinExpanded, setGherkinExpanded] = useState(!!data.gherkinText);
@@ -420,23 +788,36 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
             <table style={{ ...s.table, marginBottom: "16px" }}>
                 <tbody>
                     <tr>
-                        <td style={{ ...s.td, width: "120px", fontWeight: 600 }}>Test name</td>
-                        <td style={s.td}>
-                            <input style={{ ...s.input, ...(data.testName.trim() === "" ? s.inputError : {}) }}
-                                value={data.testName}
-                                onChange={e => updateField("testName", e.target.value)} />
-                        </td>
-                    </tr>
-                    <tr>
-                        <td style={{ ...s.td, fontWeight: 600 }}>Unit test</td>
+                        <td style={{ ...s.td, fontWeight: 600 }} title="Microflow name as it appears in Studio Pro">Unit test</td>
                         <td style={s.td}>
                             <input style={{ ...s.input, ...(data.utName.trim() === "" ? s.inputError : {}) }}
                                 value={data.utName}
-                                onChange={e => updateField("utName", e.target.value)} />
+                                onChange={e => updateField("utName", e.target.value)}
+                                title="The name of the generated UT_ microflow" />
                         </td>
                     </tr>
                 </tbody>
             </table>
+
+            {/* ── Parameter changes banner ──────────────────────────── */}
+            {data.parameterChanges && data.parameterChanges.length > 0 && (
+                <div style={{ background: theme === "Dark" ? "#2a3a1a" : "#fefce8", border: `1px solid ${theme === "Dark" ? "#6a7a3a" : "#ca8a04"}`, borderRadius: "3px", padding: "8px 12px", marginBottom: "12px", fontSize: "12px" }}>
+                    <strong style={{ color: theme === "Dark" ? "#eab308" : "#a16207" }}>The tested microflow has changed:</strong>
+                    <ul style={{ margin: "4px 0 0", paddingLeft: "20px" }}>
+                        {data.parameterChanges.map((c, i) => (
+                            <li key={i}>
+                                Parameter <strong>{c.paramName}</strong> was {c.type === "added" ? "added" : "removed"}
+                            </li>
+                        ))}
+                    </ul>
+                    <button
+                        style={{ ...s.btn, marginTop: "8px", fontWeight: 600 }}
+                        onClick={applyParameterChanges}
+                    >
+                        Apply changes
+                    </button>
+                </div>
+            )}
 
             {/* ── Gherkin ─────────────────────────────────────────────── */}
             <div style={{ marginBottom: "16px" }}>
@@ -468,13 +849,20 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
             {/* ── Objects ──────────────────────────────────────────────── */}
             {data.objects.map((obj, objIdx) => (
                 <div key={objIdx}>
-                    <h2 style={s.h2}>
-                        Object: <strong>{obj.entityName}</strong>
-                        <span style={{ ...s.muted, marginLeft: "8px" }}>${obj.variableName}</span>
+                    <h2 style={{ ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                        <span>
+                            Object: <strong>{obj.entityName}</strong>
+                            <span style={{ ...s.muted, marginLeft: "8px", fontWeight: 400 }}>${obj.variableName}</span>
+                        </span>
+                        <button style={s.btn} onClick={() => regenAllObjectAttrs(objIdx)}>
+                            &#x21bb; Regenerate all
+                        </button>
                     </h2>
                     <AttributeTable s={s}
                         attributes={obj.attributes}
                         onChange={(attrIdx, val) => updateObject(objIdx, attrIdx, val)}
+                        onRegenerate={(attrIdx) => regenObjectAttr(objIdx, attrIdx)}
+                        onFakerConfig={(attrIdx, cfg) => updateObjectFakerConfig(objIdx, attrIdx, cfg)}
                     />
                 </div>
             ))}
@@ -501,6 +889,8 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
                             <AttributeTable s={s}
                                 attributes={item.attributes}
                                 onChange={(attrIdx, val) => updateListItem(listIdx, itemIdx, attrIdx, val)}
+                                onRegenerate={(attrIdx) => regenListItemAttr(listIdx, itemIdx, attrIdx)}
+                                onFakerConfig={(attrIdx, cfg) => updateListItemFakerConfig(listIdx, itemIdx, attrIdx, cfg)}
                             />
                         </div>
                     ))}
@@ -513,13 +903,19 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
             {/* ── Primitives ───────────────────────────────────────────── */}
             {data.primitives.length > 0 && (
                 <>
-                    <h2 style={s.h2}>Variables</h2>
+                    <h2 style={{ ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                        <span>Variables</span>
+                        <button style={s.btn} onClick={regenAllPrimitives}>
+                            &#x21bb; Regenerate all
+                        </button>
+                    </h2>
                     <table style={s.table}>
                         <thead>
                             <tr>
-                                <th style={{ ...s.th, width: "30%" }}>Variable</th>
-                                <th style={{ ...s.th, width: "20%" }}>Type</th>
+                                <th style={{ ...s.th, width: "28%" }}>Variable</th>
+                                <th style={{ ...s.th, width: "18%" }}>Type</th>
                                 <th style={s.th}>Value</th>
+                                <th style={{ ...s.th, width: "32px", textAlign: "center" }}></th>
                             </tr>
                         </thead>
                         <tbody>
@@ -528,9 +924,20 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
                                 return (
                                     <tr key={i}>
                                         <td style={s.td}>${prim.variableName}</td>
-                                        <td style={s.td}><span style={s.tag}>{prim.kind}</span></td>
+                                        <td style={s.td}><span style={s.tag}>{prim.kind === "Enumeration" ? prim.enumerationName?.split(".").pop() ?? "Enum" : prim.kind}</span></td>
                                         <td style={s.td}>
-                                            {prim.kind === "DateTime" ? (
+                                            {prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0 ? (
+                                                <select
+                                                    style={s.input}
+                                                    value={prim.value}
+                                                    onChange={e => updatePrimitive(i, e.target.value)}
+                                                >
+                                                    <option value="empty">empty</option>
+                                                    {prim.enumerationValues.map(ev => (
+                                                        <option key={ev} value={ev}>{ev.split(".").pop()}</option>
+                                                    ))}
+                                                </select>
+                                            ) : prim.kind === "DateTime" ? (
                                                 <DateTimeField
                                                     s={s}
                                                     value={prim.value}
@@ -566,12 +973,68 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
                                                 </>
                                             )}
                                         </td>
+                                        <td style={{ ...s.td, textAlign: "center", padding: "4px 2px", whiteSpace: "nowrap" }}>
+                                            <button
+                                                style={s.btnRegen}
+                                                onClick={() => regenPrimitive(i)}
+                                                title="Regenerate random value"
+                                            >&#x21bb;</button>
+                                            {prim.kind !== "Enumeration" && (
+                                                <FakerConfigPopover
+                                                    config={prim.fakerConfig}
+                                                    typeName={primKindToTypeName(prim.kind)}
+                                                    onChange={cfg => updatePrimitiveFakerConfig(i, cfg)}
+                                                    s={s}
+                                                />
+                                            )}
+                                        </td>
                                     </tr>
                                 );
                             })}
                         </tbody>
                     </table>
                 </>
+            )}
+
+            {/* ── Parameter mappings ──────────────────────────────────── */}
+            {data.parameterMappings.length > 0 && (
+                <>
+                    <h2 style={s.h2} title="How variables map to the source microflow parameters">Parameter Mappings</h2>
+                    <table style={s.table}>
+                        <thead>
+                            <tr>
+                                <th style={{ ...s.th, width: "40%" }}>Parameter</th>
+                                <th style={s.th}>Mapped to</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {data.parameterMappings.map((pm, i) => (
+                                <tr key={i}>
+                                    <td style={s.td}>{pm.paramName}</td>
+                                    <td style={s.td}><code style={{ fontSize: "12px" }}>{pm.variableExpression}</code></td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </>
+            )}
+
+            {/* ── Arrangement variables ──────────────────────────────── */}
+            {data.arrangeVariables && data.arrangeVariables.length > 0 && (
+                <div style={{ marginBottom: "12px", padding: "8px 12px", background: theme === "Dark" ? "#1a2a3a" : "#f0f7ff", border: `1px solid ${theme === "Dark" ? "#2a4a6a" : "#b3d4fc"}`, borderRadius: "3px", fontSize: "12px" }}>
+                    <strong style={{ color: theme === "Dark" ? "#6dc6f7" : "#0070c0" }}>Arrangement sub-microflow variables</strong>
+                    <p style={{ ...s.muted, margin: "4px 0" }}>
+                        These variables are set by SUB_ microflow calls and available in assertions:
+                    </p>
+                    <ul style={{ margin: "4px 0 0", paddingLeft: "20px" }}>
+                        {data.arrangeVariables.map((v, i) => (
+                            <li key={i}>
+                                <code style={{ fontSize: "12px" }}>${v.name}</code>
+                                <span style={{ ...s.muted, marginLeft: "8px" }}>from {v.source}</span>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
             )}
 
             {/* ── Validation Feedback ──────────────────────────────────── */}
@@ -584,9 +1047,9 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
                             checked={data.useValidationFeedback}
                             onChange={e => updateField("useValidationFeedback", e.target.checked)}
                         />
-                        <strong>Use validation feedback</strong>
+                        <strong title="When enabled, adds a Java action call after the microflow to retrieve validation errors">Use validation feedback</strong>
                         <span style={{ ...s.muted, marginLeft: "8px" }}>
-                            Calls JA_RetrieveErrorsForObject per object
+                            Calls JA_RetrieveErrorsForObject — use $ErrorList in assertions
                         </span>
                     </label>
                     {data.useValidationFeedback && (
@@ -605,46 +1068,74 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
                 </div>
             )}
 
-            {/* ── Assertion ────────────────────────────────────────────── */}
-            <h2 style={s.h2}>Assertion (UnitTesting.AssertUsingExpression)</h2>
-            <table style={s.table}>
-                <tbody>
-                    <tr>
-                        <td style={{ ...s.td, width: "120px", fontWeight: 600 }}>Expression</td>
-                        <td style={s.td}>
-                            <input
-                                style={{ ...s.input, ...(data.assertExpression.trim() === "" ? s.inputError : {}) }}
-                                value={data.assertExpression}
-                                onChange={e => updateField("assertExpression", e.target.value)}
-                            />
-                        </td>
-                    </tr>
-                    <tr>
-                        <td style={{ ...s.td, fontWeight: 600 }}>Failure message</td>
-                        <td style={s.td}>
-                            <input
-                                style={{ ...s.input, ...(data.assertMessage.trim() === "" ? s.inputError : {}) }}
-                                value={data.assertMessage}
-                                onChange={e => updateField("assertMessage", e.target.value)}
-                            />
-                        </td>
-                    </tr>
-                    <tr>
-                        <td style={{ ...s.td, fontWeight: 600 }}>Stop on failure</td>
-                        <td style={s.td}>
-                            <label style={{ fontSize: "12px", display: "flex", alignItems: "center" }}>
-                                <input
-                                    type="checkbox"
-                                    style={s.checkbox}
-                                    checked={data.stopOnFailure}
-                                    onChange={e => updateField("stopOnFailure", e.target.checked)}
-                                />
-                                {data.stopOnFailure ? "Yes" : "No"}
-                            </label>
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
+            {/* ── Assertions ───────────────────────────────────────────── */}
+            <h2 style={{ ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span>Assertions (UnitTesting.AssertUsingExpression)</span>
+                <button style={s.btn} onClick={addAssertion}>+ Add assertion</button>
+            </h2>
+            {/* ── Assertion templates ──────────────────────────────── */}
+            <AssertionTemplates returnTypeKind={data.returnTypeKind} s={s} onInsert={(expr, msg) => {
+                setData(prev => ({
+                    ...prev,
+                    assertions: [...prev.assertions, { expression: expr, message: msg, stopOnFailure: false }],
+                }));
+            }} />
+            {data.assertions.map((assertion, ai) => (
+                <div key={ai} style={{ marginBottom: "12px", paddingLeft: data.assertions.length > 1 ? "8px" : "0", borderLeft: data.assertions.length > 1 ? `3px solid ${theme === "Dark" ? "#444" : "#ddd"}` : "none" }}>
+                    {data.assertions.length > 1 && (
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "4px" }}>
+                            <span style={{ ...s.muted, fontWeight: 600 }}>Assertion {ai + 1}</span>
+                            <span>
+                                <button style={s.btn} onClick={() => moveAssertion(ai, -1)} disabled={ai === 0} title="Move up">&#x25B2;</button>
+                                <button style={s.btn} onClick={() => moveAssertion(ai, 1)} disabled={ai === data.assertions.length - 1} title="Move down">&#x25BC;</button>
+                                <button style={{ ...s.btn, ...s.btnDanger }} onClick={() => removeAssertion(ai)}>Remove</button>
+                            </span>
+                        </div>
+                    )}
+                    <table style={s.table}>
+                        <tbody>
+                            <tr>
+                                <td style={{ ...s.td, width: "120px", fontWeight: 600 }} title="A Mendix expression that must evaluate to true">Expression</td>
+                                <td style={s.td}>
+                                    <AutoTextArea
+                                        style={s.textarea}
+                                        errorStyle={s.inputError}
+                                        value={assertion.expression}
+                                        onChange={val => updateAssertion(ai, "expression", val)}
+                                        placeholder="e.g. $Result != empty  or  $MyList[2]/Name = 'test'"
+                                    />
+                                </td>
+                            </tr>
+                            <tr>
+                                <td style={{ ...s.td, fontWeight: 600 }} title="Message shown when the assertion fails (wrap in single quotes)">Failure message</td>
+                                <td style={s.td}>
+                                    <AutoTextArea
+                                        style={s.textarea}
+                                        errorStyle={s.inputError}
+                                        value={assertion.message}
+                                        onChange={val => updateAssertion(ai, "message", val)}
+                                        placeholder="e.g. 'Expected result to not be empty'"
+                                    />
+                                </td>
+                            </tr>
+                            <tr>
+                                <td style={{ ...s.td, fontWeight: 600 }} title="If true, test execution stops when this assertion fails">Stop on failure</td>
+                                <td style={s.td}>
+                                    <label style={{ fontSize: "12px", display: "flex", alignItems: "center" }}>
+                                        <input
+                                            type="checkbox"
+                                            style={s.checkbox}
+                                            checked={assertion.stopOnFailure}
+                                            onChange={e => updateAssertion(ai, "stopOnFailure", e.target.checked)}
+                                        />
+                                        {assertion.stopOnFailure ? "Yes" : "No"}
+                                    </label>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            ))}
 
             {/* ── Validation errors ─────────────────────────────────────── */}
             {hasErrors && (
@@ -705,8 +1196,7 @@ export const component: IComponent = {
             </StrictMode>
         );
 
-        // Track a resetBusy callback so we can reset the button state on completion
-        let resetBusy: (() => void) | null = null;
+        let onCompletion: ((createdUtId?: string, createdUtName?: string) => void) | null = null;
 
         await studioPro.ui.messagePassing.addMessageHandler<MainToUiMessage>(async (info) => {
             if (info.message.type === "previewData") {
@@ -734,12 +1224,12 @@ export const component: IComponent = {
                             theme={theme}
                             onCreateMicroflows={handleCreate}
                             onSaveExisting={handleSave}
-                            onRegisterReset={(fn) => { resetBusy = fn; }}
+                            onRegisterCompletion={(fn) => { onCompletion = fn; }}
                         />
                     </StrictMode>
                 );
             } else if (info.message.type === "operationComplete") {
-                if (resetBusy) resetBusy();
+                if (onCompletion) onCompletion(info.message.createdUtId, info.message.createdUtName);
             }
         });
 

@@ -1,8 +1,10 @@
 import {
   __commonJS,
   __toESM,
-  t
-} from "./chunk-UESUDKJF.js";
+  era,
+  randomPrimitiveExpression,
+  randomValueExpression
+} from "./chunk-4JIWWKSL.js";
 
 // node_modules/react/cjs/react.development.js
 var require_react_development = __commonJS({
@@ -23611,15 +23613,21 @@ function applyGherkinToPreview(parsed, data) {
   }
   const thenSteps = parsed.steps.filter((s) => s.resolvedKeyword === "Then");
   if (thenSteps.length > 0) {
-    const assertParts = [];
+    const scenarioLabel = parsed.scenario || parsed.feature;
+    const newAssertions = [];
     for (const step of thenSteps) {
       const expr = buildAssertFromThen(step.text, updated);
-      if (expr) assertParts.push(expr);
+      if (expr) {
+        newAssertions.push({
+          expression: expr,
+          message: `'${scenarioLabel}: ${step.text}'`,
+          stopOnFailure: false
+        });
+      }
     }
-    if (assertParts.length > 0) {
-      updated.assertExpression = assertParts.length === 1 ? assertParts[0] : assertParts.map((p) => `(${p})`).join(" and ");
+    if (newAssertions.length > 0) {
+      updated.assertions = newAssertions;
     }
-    updated.assertMessage = `'${parsed.scenario || parsed.feature}'`;
   }
   return updated;
 }
@@ -23853,7 +23861,9 @@ function getStyles(theme) {
     footer: { marginTop: "20px", paddingTop: "12px", borderTop: `1px solid ${border}`, display: "flex", alignItems: "center", gap: "16px" },
     muted: { color: mutedFg, fontSize: "12px" },
     errorBox: { background: errorBg, border: `1px solid ${errorBorder}`, borderRadius: "3px", padding: "8px 12px", marginTop: "12px", fontSize: "12px", color: errorBorder },
-    errorText: { color: errorBorder, fontSize: "11px", marginTop: "2px" }
+    errorText: { color: errorBorder, fontSize: "11px", marginTop: "2px" },
+    btnRegen: { padding: "2px 6px", cursor: "pointer", border: `1px solid ${btnBorder}`, borderRadius: "3px", background: btnBg, color: mutedFg, fontSize: "11px", lineHeight: 1, flexShrink: 0, title: "Regenerate random value" },
+    textarea: { width: "100%", boxSizing: "border-box", padding: "4px 6px", border: `1px solid ${inputBorder}`, fontSize: "12px", background: inputBg, color: fg, fontFamily: "Consolas, monospace", resize: "vertical", minHeight: "28px", overflow: "hidden" }
   };
 }
 function isMendixExpression(value) {
@@ -23862,6 +23872,7 @@ function isMendixExpression(value) {
 function validateAttrValue(value, typeName) {
   if (value.trim() === "") return "Value is required";
   if (isMendixExpression(value)) return null;
+  if (value.trim() === "empty" && typeName !== "DomainModels$BooleanAttributeType") return null;
   switch (typeName) {
     case "DomainModels$StringAttributeType":
     case "DomainModels$HashedStringAttributeType":
@@ -23890,6 +23901,7 @@ function validateAttrValue(value, typeName) {
 function validatePrimitiveValue(value, kind) {
   if (value.trim() === "") return "Value is required";
   if (isMendixExpression(value)) return null;
+  if (value.trim() === "empty" && kind !== "Boolean") return null;
   switch (kind) {
     case "String":
       if (!value.startsWith("'"))
@@ -23904,6 +23916,8 @@ function validatePrimitiveValue(value, kind) {
     case "Boolean":
       if (value.trim() !== "true" && value.trim() !== "false") return "Must be true or false";
       return null;
+    case "Enumeration":
+      return null;
     default:
       return null;
   }
@@ -23913,14 +23927,16 @@ function validateRequired(value, label) {
 }
 function collectErrors(data) {
   const errors = [];
-  const r1 = validateRequired(data.testName, "Test name");
-  if (r1) errors.push(r1);
   const r2 = validateRequired(data.utName, "Unit test name");
   if (r2) errors.push(r2);
-  const r3 = validateRequired(data.assertExpression, "Assert expression");
-  if (r3) errors.push(r3);
-  const r4 = validateRequired(data.assertMessage, "FailureMessage");
-  if (r4) errors.push(r4);
+  for (let i = 0; i < data.assertions.length; i++) {
+    const a = data.assertions[i];
+    const label = data.assertions.length === 1 ? "" : ` ${i + 1}`;
+    const r3 = validateRequired(a.expression, `Assert${label} expression`);
+    if (r3) errors.push(r3);
+    const r4 = validateRequired(a.message, `Assert${label} failure message`);
+    if (r4) errors.push(r4);
+  }
   for (const obj of data.objects) {
     for (const attr of obj.attributes) {
       if (attr.value !== null) {
@@ -23982,10 +23998,33 @@ function DateTimeField({ value, onChange, s }) {
     }
   ));
 }
-function AttributeTable({ attributes, onChange, s }) {
+function AutoTextArea({ value, onChange, onBlur, style, errorStyle, placeholder }) {
+  const ref = import_react.default.useRef(null);
+  const hasError = value.trim() === "" && errorStyle;
+  import_react.default.useEffect(() => {
+    const el = ref.current;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height = el.scrollHeight + "px";
+    }
+  }, [value]);
+  return /* @__PURE__ */ import_react.default.createElement(
+    "textarea",
+    {
+      ref,
+      style: { ...style, ...hasError ? errorStyle : {} },
+      value,
+      onChange: (e) => onChange(e.target.value),
+      onBlur,
+      placeholder,
+      rows: 1
+    }
+  );
+}
+function AttributeTable({ attributes, onChange, onRegenerate, onFakerConfig, s }) {
   const settable = attributes.filter((a) => a.value !== null);
   if (settable.length === 0) return /* @__PURE__ */ import_react.default.createElement("p", { style: s.muted }, "No settable attributes");
-  return /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("thead", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "30%" } }, "Attribute"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "20%" } }, "Type"), /* @__PURE__ */ import_react.default.createElement("th", { style: s.th }, "Value"))), /* @__PURE__ */ import_react.default.createElement("tbody", null, attributes.map((attr, i) => {
+  return /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("thead", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "28%" } }, "Attribute"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "18%" } }, "Type"), /* @__PURE__ */ import_react.default.createElement("th", { style: s.th }, "Value"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "32px", textAlign: "center" } }))), /* @__PURE__ */ import_react.default.createElement("tbody", null, attributes.map((attr, i) => {
     if (attr.value === null) return null;
     const error = validateAttrValue(attr.value, attr.typeName);
     return /* @__PURE__ */ import_react.default.createElement("tr", { key: i }, /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, attr.name), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("span", { style: s.tag }, friendlyType(attr.typeName))), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, attr.enumerationValues && attr.enumerationValues.length > 0 ? /* @__PURE__ */ import_react.default.createElement(
@@ -23995,7 +24034,7 @@ function AttributeTable({ attributes, onChange, s }) {
         value: attr.value ?? "empty",
         onChange: (e) => onChange(i, e.target.value)
       },
-      /* @__PURE__ */ import_react.default.createElement("option", { value: "empty" }),
+      /* @__PURE__ */ import_react.default.createElement("option", { value: "empty" }, "empty"),
       attr.enumerationValues.map((ev) => /* @__PURE__ */ import_react.default.createElement("option", { key: ev, value: ev }, ev.split(".").pop()))
     ) : attr.typeName === "DomainModels$DateTimeAttributeType" ? /* @__PURE__ */ import_react.default.createElement(
       DateTimeField,
@@ -24027,19 +24066,168 @@ function AttributeTable({ attributes, onChange, s }) {
         onChange: (e) => onChange(i, e.target.value),
         title: error ?? void 0
       }
-    ), error && !attr.enumerationValues?.length && attr.typeName !== "DomainModels$BooleanAttributeType" && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorText }, error)));
+    ), error && !attr.enumerationValues?.length && attr.typeName !== "DomainModels$BooleanAttributeType" && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorText }, error)), /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, textAlign: "center", padding: "4px 2px", whiteSpace: "nowrap" } }, /* @__PURE__ */ import_react.default.createElement(
+      "button",
+      {
+        style: s.btnRegen,
+        onClick: () => onRegenerate(i),
+        title: "Regenerate random value"
+      },
+      "\u21BB"
+    ), onFakerConfig && /* @__PURE__ */ import_react.default.createElement(
+      FakerConfigPopover,
+      {
+        config: attr.fakerConfig,
+        typeName: attr.typeName,
+        onChange: (cfg) => onFakerConfig(i, cfg),
+        s
+      }
+    )));
   })));
 }
 function friendlyType(typeName) {
   return typeName.replace("DomainModels$", "").replace("AttributeType", "");
 }
-function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onRegisterReset }) {
+function primKindToTypeName(kind) {
+  const map = {
+    String: "DomainModels$StringAttributeType",
+    Integer: "DomainModels$IntegerAttributeType",
+    Decimal: "DomainModels$DecimalAttributeType",
+    Boolean: "DomainModels$BooleanAttributeType",
+    DateTime: "DomainModels$DateTimeAttributeType"
+  };
+  return map[kind] ?? "";
+}
+function FakerConfigPopover({ config, typeName, onChange, s }) {
+  const [open, setOpen] = (0, import_react.useState)(false);
+  const isString = typeName.includes("String") || typeName.includes("Hashed");
+  const isNumeric = typeName.includes("Integer") || typeName.includes("Long") || typeName.includes("Decimal");
+  const isDecimal = typeName.includes("Decimal");
+  if (!isString && !isNumeric) return null;
+  const cfg = config ?? {};
+  const update = (patch) => {
+    const next = { ...cfg, ...patch };
+    const hasValues = next.stringLength || next.minValue !== void 0 || next.maxValue !== void 0 || next.fractionDigits !== void 0;
+    onChange(hasValues ? next : void 0);
+  };
+  const hasConfig = config && (config.stringLength || config.minValue !== void 0 || config.maxValue !== void 0 || config.fractionDigits !== void 0);
+  return /* @__PURE__ */ import_react.default.createElement("span", { style: { position: "relative", display: "inline-block" } }, /* @__PURE__ */ import_react.default.createElement(
+    "button",
+    {
+      style: { ...s.btnRegen, fontSize: "10px", color: hasConfig ? "#0595DB" : void 0 },
+      onClick: () => setOpen((p) => !p),
+      title: "Configure random value generation"
+    },
+    "\u2699"
+  ), open && /* @__PURE__ */ import_react.default.createElement("div", { style: { position: "absolute", right: 0, top: "100%", zIndex: 10, background: s.container.background, border: `1px solid ${s.th.background}`, borderRadius: "4px", padding: "8px", minWidth: "180px", boxShadow: "0 2px 8px rgba(0,0,0,0.2)" } }, /* @__PURE__ */ import_react.default.createElement("div", { style: { fontSize: "11px", fontWeight: 600, marginBottom: "6px" } }, "Faker options"), isString && /* @__PURE__ */ import_react.default.createElement("label", { style: { display: "block", fontSize: "11px", marginBottom: "4px" } }, "String length", /* @__PURE__ */ import_react.default.createElement(
+    "input",
+    {
+      type: "number",
+      min: 1,
+      max: 1e3,
+      style: { ...s.input, width: "60px", marginLeft: "6px" },
+      value: cfg.stringLength ?? "",
+      onChange: (e) => update({ stringLength: e.target.value ? Number(e.target.value) : void 0 }),
+      placeholder: "auto"
+    }
+  )), isNumeric && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { style: { display: "block", fontSize: "11px", marginBottom: "4px" } }, "Min", /* @__PURE__ */ import_react.default.createElement(
+    "input",
+    {
+      type: "number",
+      style: { ...s.input, width: "80px", marginLeft: "6px" },
+      value: cfg.minValue ?? "",
+      onChange: (e) => update({ minValue: e.target.value ? Number(e.target.value) : void 0 }),
+      placeholder: "auto"
+    }
+  )), /* @__PURE__ */ import_react.default.createElement("label", { style: { display: "block", fontSize: "11px", marginBottom: "4px" } }, "Max", /* @__PURE__ */ import_react.default.createElement(
+    "input",
+    {
+      type: "number",
+      style: { ...s.input, width: "80px", marginLeft: "6px" },
+      value: cfg.maxValue ?? "",
+      onChange: (e) => update({ maxValue: e.target.value ? Number(e.target.value) : void 0 }),
+      placeholder: "auto"
+    }
+  ))), isDecimal && /* @__PURE__ */ import_react.default.createElement("label", { style: { display: "block", fontSize: "11px", marginBottom: "4px" } }, "Decimals", /* @__PURE__ */ import_react.default.createElement(
+    "input",
+    {
+      type: "number",
+      min: 0,
+      max: 10,
+      style: { ...s.input, width: "50px", marginLeft: "6px" },
+      value: cfg.fractionDigits ?? "",
+      onChange: (e) => update({ fractionDigits: e.target.value ? Number(e.target.value) : void 0 }),
+      placeholder: "2"
+    }
+  )), hasConfig && /* @__PURE__ */ import_react.default.createElement(
+    "button",
+    {
+      style: { ...s.btn, fontSize: "10px", marginTop: "4px", padding: "2px 6px" },
+      onClick: () => {
+        onChange(void 0);
+        setOpen(false);
+      }
+    },
+    "Reset to defaults"
+  )));
+}
+function AssertionTemplates({ returnTypeKind, s, onInsert }) {
+  const templates = [];
+  if (returnTypeKind === "Object") {
+    templates.push({ label: "Result not empty", expr: "$Result != empty", msg: "'Expected result object to not be empty'" });
+  }
+  if (returnTypeKind === "List") {
+    templates.push(
+      { label: "List not empty", expr: "length($Result) > 0", msg: "'Expected result list to not be empty'" },
+      { label: "List has N items", expr: "length($Result) = 1", msg: "'Expected result list to have 1 item'" },
+      { label: "First item attr", expr: "head($Result)/Attribute = 'expected'", msg: "'Expected first item attribute to match'" }
+    );
+  }
+  if (returnTypeKind === "Boolean") {
+    templates.push(
+      { label: "Result is true", expr: "$Result", msg: "'Expected result to be true'" },
+      { label: "Result is false", expr: "not($Result)", msg: "'Expected result to be false'" }
+    );
+  }
+  if (returnTypeKind === "String") {
+    templates.push(
+      { label: "Result not empty", expr: "$Result != ''", msg: "'Expected result string to not be empty'" }
+    );
+  }
+  if (returnTypeKind === "Integer" || returnTypeKind === "Decimal") {
+    templates.push(
+      { label: "Result > 0", expr: "$Result > 0", msg: "'Expected result to be greater than 0'" }
+    );
+  }
+  if (templates.length === 0) return null;
+  return /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "8px", display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, fontSize: "11px", marginRight: "4px" } }, "Quick add:"), templates.map((t, i) => /* @__PURE__ */ import_react.default.createElement(
+    "button",
+    {
+      key: i,
+      style: { ...s.btn, padding: "2px 8px", fontSize: "11px" },
+      onClick: () => onInsert(t.expr, t.msg),
+      title: t.expr
+    },
+    t.label
+  )));
+}
+function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onRegisterCompletion }) {
   const s = (0, import_react.useMemo)(() => getStyles(theme), [theme]);
   const [data, setData] = (0, import_react.useState)(initial);
   const [busy, setBusy] = (0, import_react.useState)(false);
   import_react.default.useEffect(() => {
-    onRegisterReset(() => setBusy(false));
-  }, [onRegisterReset]);
+    onRegisterCompletion((createdUtId, createdUtName) => {
+      setBusy(false);
+      if (createdUtId) {
+        setData((prev) => ({
+          ...prev,
+          editMode: true,
+          existingUtId: createdUtId,
+          utName: createdUtName ?? prev.utName
+        }));
+      }
+    });
+  }, [onRegisterCompletion]);
   const updateObject = (0, import_react.useCallback)((objIdx, attrIdx, value) => {
     setData((prev) => {
       const objects = [...prev.objects];
@@ -24065,7 +24253,10 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
       const lists = [...prev.lists];
       const list = lists[listIdx];
       const newIndex = list.items.length + 1;
-      const newAttrs = list.templateAttributes.map((ta) => ({ ...ta }));
+      const newAttrs = list.templateAttributes.map((ta) => ({
+        ...ta,
+        value: ta.value !== null ? randomValueExpression({ name: ta.name, typeName: ta.typeName, enumerationValues: ta.enumerationValues }) ?? ta.value : null
+      }));
       const newItem = {
         variableName: `New${list.entityName}_${newIndex}`,
         entityQualifiedName: list.entityQualifiedName,
@@ -24091,8 +24282,143 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
       return { ...prev, primitives };
     });
   }, []);
+  const updateObjectFakerConfig = (0, import_react.useCallback)((objIdx, attrIdx, config) => {
+    setData((prev) => {
+      const objects = [...prev.objects];
+      const attrs = [...objects[objIdx].attributes];
+      attrs[attrIdx] = { ...attrs[attrIdx], fakerConfig: config };
+      objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+      return { ...prev, objects };
+    });
+  }, []);
+  const updateListItemFakerConfig = (0, import_react.useCallback)((listIdx, itemIdx, attrIdx, config) => {
+    setData((prev) => {
+      const lists = [...prev.lists];
+      const items = [...lists[listIdx].items];
+      const attrs = [...items[itemIdx].attributes];
+      attrs[attrIdx] = { ...attrs[attrIdx], fakerConfig: config };
+      items[itemIdx] = { ...items[itemIdx], attributes: attrs };
+      lists[listIdx] = { ...lists[listIdx], items };
+      return { ...prev, lists };
+    });
+  }, []);
+  const updatePrimitiveFakerConfig = (0, import_react.useCallback)((primIdx, config) => {
+    setData((prev) => {
+      const primitives = [...prev.primitives];
+      primitives[primIdx] = { ...primitives[primIdx], fakerConfig: config };
+      return { ...prev, primitives };
+    });
+  }, []);
+  const regenObjectAttr = (0, import_react.useCallback)((objIdx, attrIdx) => {
+    setData((prev) => {
+      const objects = [...prev.objects];
+      const attrs = [...objects[objIdx].attributes];
+      const attr = attrs[attrIdx];
+      const newValue = randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig });
+      if (newValue !== null) attrs[attrIdx] = { ...attr, value: newValue };
+      objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+      return { ...prev, objects };
+    });
+  }, []);
+  const regenAllObjectAttrs = (0, import_react.useCallback)((objIdx) => {
+    setData((prev) => {
+      const objects = [...prev.objects];
+      const attrs = objects[objIdx].attributes.map(
+        (attr) => attr.value !== null ? { ...attr, value: randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig }) ?? attr.value } : attr
+      );
+      objects[objIdx] = { ...objects[objIdx], attributes: attrs };
+      return { ...prev, objects };
+    });
+  }, []);
+  const regenListItemAttr = (0, import_react.useCallback)((listIdx, itemIdx, attrIdx) => {
+    setData((prev) => {
+      const lists = [...prev.lists];
+      const items = [...lists[listIdx].items];
+      const attrs = [...items[itemIdx].attributes];
+      const attr = attrs[attrIdx];
+      const newValue = randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues, fakerConfig: attr.fakerConfig });
+      if (newValue !== null) attrs[attrIdx] = { ...attr, value: newValue };
+      items[itemIdx] = { ...items[itemIdx], attributes: attrs };
+      lists[listIdx] = { ...lists[listIdx], items };
+      return { ...prev, lists };
+    });
+  }, []);
+  const regenPrimitive = (0, import_react.useCallback)((primIdx) => {
+    setData((prev) => {
+      const primitives = [...prev.primitives];
+      const prim = primitives[primIdx];
+      if (prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0) {
+        const newValue = prim.enumerationValues[Math.floor(Math.random() * prim.enumerationValues.length)];
+        primitives[primIdx] = { ...prim, value: newValue };
+      } else {
+        primitives[primIdx] = { ...prim, value: randomPrimitiveExpression(prim.kind, prim.variableName, prim.fakerConfig) };
+      }
+      return { ...prev, primitives };
+    });
+  }, []);
+  const regenAllPrimitives = (0, import_react.useCallback)(() => {
+    setData((prev) => {
+      const primitives = prev.primitives.map((prim) => {
+        if (prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0) {
+          return { ...prim, value: prim.enumerationValues[Math.floor(Math.random() * prim.enumerationValues.length)] };
+        }
+        return { ...prim, value: randomPrimitiveExpression(prim.kind, prim.variableName, prim.fakerConfig) };
+      });
+      return { ...prev, primitives };
+    });
+  }, []);
   const updateField = (0, import_react.useCallback)((key, value) => {
     setData((prev) => ({ ...prev, [key]: value }));
+  }, []);
+  const updateAssertion = (0, import_react.useCallback)((idx, key, value) => {
+    setData((prev) => {
+      const assertions = [...prev.assertions];
+      assertions[idx] = { ...assertions[idx], [key]: value };
+      return { ...prev, assertions };
+    });
+  }, []);
+  const addAssertion = (0, import_react.useCallback)(() => {
+    setData((prev) => ({
+      ...prev,
+      assertions: [...prev.assertions, { expression: "", message: "'Assertion failed'", stopOnFailure: false }]
+    }));
+  }, []);
+  const removeAssertion = (0, import_react.useCallback)((idx) => {
+    setData((prev) => ({
+      ...prev,
+      assertions: prev.assertions.filter((_, i) => i !== idx)
+    }));
+  }, []);
+  const moveAssertion = (0, import_react.useCallback)((idx, direction) => {
+    setData((prev) => {
+      const assertions = [...prev.assertions];
+      const target = idx + direction;
+      if (target < 0 || target >= assertions.length) return prev;
+      [assertions[idx], assertions[target]] = [assertions[target], assertions[idx]];
+      return { ...prev, assertions };
+    });
+  }, []);
+  const applyParameterChanges = (0, import_react.useCallback)(() => {
+    setData((prev) => {
+      if (!prev.parameterChanges) return prev;
+      let next = { ...prev };
+      const removedParams = /* @__PURE__ */ new Set();
+      for (const change of prev.parameterChanges) {
+        if (change.type === "added") {
+          if (change.addedObject) next.objects = [...next.objects, change.addedObject];
+          if (change.addedList) next.lists = [...next.lists, change.addedList];
+          if (change.addedPrimitive) next.primitives = [...next.primitives, change.addedPrimitive];
+          if (change.addedMapping) next.parameterMappings = [...next.parameterMappings, change.addedMapping];
+        } else {
+          removedParams.add(change.paramName);
+        }
+      }
+      if (removedParams.size > 0) {
+        next.parameterMappings = next.parameterMappings.filter((m) => !removedParams.has(m.paramName));
+      }
+      next.parameterChanges = void 0;
+      return next;
+    });
   }, []);
   const [gherkinExpanded, setGherkinExpanded] = (0, import_react.useState)(!!data.gherkinText);
   const handleParseGherkin = (0, import_react.useCallback)(() => {
@@ -24113,21 +24439,22 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
     setBusy(true);
     onSaveExisting(data);
   }, [data, onSaveExisting, hasErrors]);
-  return /* @__PURE__ */ import_react.default.createElement("div", { style: s.container }, /* @__PURE__ */ import_react.default.createElement("h1", { style: s.h1 }, "Unit Test Preview"), /* @__PURE__ */ import_react.default.createElement("table", { style: { ...s.table, marginBottom: "16px" } }, /* @__PURE__ */ import_react.default.createElement("tbody", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, width: "120px", fontWeight: 600 } }, "Test name"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
-    "input",
-    {
-      style: { ...s.input, ...data.testName.trim() === "" ? s.inputError : {} },
-      value: data.testName,
-      onChange: (e) => updateField("testName", e.target.value)
-    }
-  ))), /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 } }, "Unit test"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
+  return /* @__PURE__ */ import_react.default.createElement("div", { style: s.container }, /* @__PURE__ */ import_react.default.createElement("h1", { style: s.h1 }, "Unit Test Preview"), /* @__PURE__ */ import_react.default.createElement("table", { style: { ...s.table, marginBottom: "16px" } }, /* @__PURE__ */ import_react.default.createElement("tbody", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 }, title: "Microflow name as it appears in Studio Pro" }, "Unit test"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
     "input",
     {
       style: { ...s.input, ...data.utName.trim() === "" ? s.inputError : {} },
       value: data.utName,
-      onChange: (e) => updateField("utName", e.target.value)
+      onChange: (e) => updateField("utName", e.target.value),
+      title: "The name of the generated UT_ microflow"
     }
-  ))))), /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "16px" } }, /* @__PURE__ */ import_react.default.createElement(
+  ))))), data.parameterChanges && data.parameterChanges.length > 0 && /* @__PURE__ */ import_react.default.createElement("div", { style: { background: theme === "Dark" ? "#2a3a1a" : "#fefce8", border: `1px solid ${theme === "Dark" ? "#6a7a3a" : "#ca8a04"}`, borderRadius: "3px", padding: "8px 12px", marginBottom: "12px", fontSize: "12px" } }, /* @__PURE__ */ import_react.default.createElement("strong", { style: { color: theme === "Dark" ? "#eab308" : "#a16207" } }, "The tested microflow has changed:"), /* @__PURE__ */ import_react.default.createElement("ul", { style: { margin: "4px 0 0", paddingLeft: "20px" } }, data.parameterChanges.map((c, i) => /* @__PURE__ */ import_react.default.createElement("li", { key: i }, "Parameter ", /* @__PURE__ */ import_react.default.createElement("strong", null, c.paramName), " was ", c.type === "added" ? "added" : "removed"))), /* @__PURE__ */ import_react.default.createElement(
+    "button",
+    {
+      style: { ...s.btn, marginTop: "8px", fontWeight: 600 },
+      onClick: applyParameterChanges
+    },
+    "Apply changes"
+  )), /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "16px" } }, /* @__PURE__ */ import_react.default.createElement(
     "h2",
     {
       style: { ...s.h2, cursor: "pointer", userSelect: "none" },
@@ -24151,12 +24478,14 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
       disabled: data.gherkinText.trim() === ""
     },
     "Apply Gherkin to test"
-  ), /* @__PURE__ */ import_react.default.createElement("span", { style: s.muted }, "Matches Given values to attributes, Then to assertions")))), data.objects.map((obj, objIdx) => /* @__PURE__ */ import_react.default.createElement("div", { key: objIdx }, /* @__PURE__ */ import_react.default.createElement("h2", { style: s.h2 }, "Object: ", /* @__PURE__ */ import_react.default.createElement("strong", null, obj.entityName), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px" } }, "$", obj.variableName)), /* @__PURE__ */ import_react.default.createElement(
+  ), /* @__PURE__ */ import_react.default.createElement("span", { style: s.muted }, "Matches Given values to attributes, Then to assertions")))), data.objects.map((obj, objIdx) => /* @__PURE__ */ import_react.default.createElement("div", { key: objIdx }, /* @__PURE__ */ import_react.default.createElement("h2", { style: { ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" } }, /* @__PURE__ */ import_react.default.createElement("span", null, "Object: ", /* @__PURE__ */ import_react.default.createElement("strong", null, obj.entityName), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px", fontWeight: 400 } }, "$", obj.variableName)), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: () => regenAllObjectAttrs(objIdx) }, "\u21BB Regenerate all")), /* @__PURE__ */ import_react.default.createElement(
     AttributeTable,
     {
       s,
       attributes: obj.attributes,
-      onChange: (attrIdx, val) => updateObject(objIdx, attrIdx, val)
+      onChange: (attrIdx, val) => updateObject(objIdx, attrIdx, val),
+      onRegenerate: (attrIdx) => regenObjectAttr(objIdx, attrIdx),
+      onFakerConfig: (attrIdx, cfg) => updateObjectFakerConfig(objIdx, attrIdx, cfg)
     }
   ))), data.lists.map((list, listIdx) => /* @__PURE__ */ import_react.default.createElement("div", { key: listIdx }, /* @__PURE__ */ import_react.default.createElement("h2", { style: s.h2 }, "List: ", /* @__PURE__ */ import_react.default.createElement("strong", null, list.entityName), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px" } }, "$", list.variableName), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.tag, marginLeft: "8px" } }, list.items.length, " items")), list.items.map((item, itemIdx) => /* @__PURE__ */ import_react.default.createElement("div", { key: itemIdx }, /* @__PURE__ */ import_react.default.createElement("h3", { style: { ...s.h3, display: "flex", alignItems: "center", justifyContent: "space-between" } }, /* @__PURE__ */ import_react.default.createElement("span", null, "Item ", itemIdx + 1, ": $", item.variableName), /* @__PURE__ */ import_react.default.createElement(
     "button",
@@ -24170,11 +24499,22 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
     {
       s,
       attributes: item.attributes,
-      onChange: (attrIdx, val) => updateListItem(listIdx, itemIdx, attrIdx, val)
+      onChange: (attrIdx, val) => updateListItem(listIdx, itemIdx, attrIdx, val),
+      onRegenerate: (attrIdx) => regenListItemAttr(listIdx, itemIdx, attrIdx),
+      onFakerConfig: (attrIdx, cfg) => updateListItemFakerConfig(listIdx, itemIdx, attrIdx, cfg)
     }
-  ))), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: () => addListItem(listIdx) }, "+ Add extra random data"))), data.primitives.length > 0 && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("h2", { style: s.h2 }, "Variables"), /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("thead", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "30%" } }, "Variable"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "20%" } }, "Type"), /* @__PURE__ */ import_react.default.createElement("th", { style: s.th }, "Value"))), /* @__PURE__ */ import_react.default.createElement("tbody", null, data.primitives.map((prim, i) => {
+  ))), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: () => addListItem(listIdx) }, "+ Add extra random data"))), data.primitives.length > 0 && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("h2", { style: { ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" } }, /* @__PURE__ */ import_react.default.createElement("span", null, "Variables"), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: regenAllPrimitives }, "\u21BB Regenerate all")), /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("thead", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "28%" } }, "Variable"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "18%" } }, "Type"), /* @__PURE__ */ import_react.default.createElement("th", { style: s.th }, "Value"), /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "32px", textAlign: "center" } }))), /* @__PURE__ */ import_react.default.createElement("tbody", null, data.primitives.map((prim, i) => {
     const err = validatePrimitiveValue(prim.value, prim.kind);
-    return /* @__PURE__ */ import_react.default.createElement("tr", { key: i }, /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, "$", prim.variableName), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("span", { style: s.tag }, prim.kind)), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, prim.kind === "DateTime" ? /* @__PURE__ */ import_react.default.createElement(
+    return /* @__PURE__ */ import_react.default.createElement("tr", { key: i }, /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, "$", prim.variableName), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("span", { style: s.tag }, prim.kind === "Enumeration" ? prim.enumerationName?.split(".").pop() ?? "Enum" : prim.kind)), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, prim.kind === "Enumeration" && prim.enumerationValues && prim.enumerationValues.length > 0 ? /* @__PURE__ */ import_react.default.createElement(
+      "select",
+      {
+        style: s.input,
+        value: prim.value,
+        onChange: (e) => updatePrimitive(i, e.target.value)
+      },
+      /* @__PURE__ */ import_react.default.createElement("option", { value: "empty" }, "empty"),
+      prim.enumerationValues.map((ev) => /* @__PURE__ */ import_react.default.createElement("option", { key: ev, value: ev }, ev.split(".").pop()))
+    ) : prim.kind === "DateTime" ? /* @__PURE__ */ import_react.default.createElement(
       DateTimeField,
       {
         s,
@@ -24204,8 +24544,24 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
         onChange: (e) => updatePrimitive(i, e.target.value),
         title: err ?? void 0
       }
-    ), err && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorText }, err))));
-  })))), data.objects.length > 0 && /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "12px" } }, /* @__PURE__ */ import_react.default.createElement("label", { style: { fontSize: "12px", display: "flex", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement(
+    ), err && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorText }, err))), /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, textAlign: "center", padding: "4px 2px", whiteSpace: "nowrap" } }, /* @__PURE__ */ import_react.default.createElement(
+      "button",
+      {
+        style: s.btnRegen,
+        onClick: () => regenPrimitive(i),
+        title: "Regenerate random value"
+      },
+      "\u21BB"
+    ), prim.kind !== "Enumeration" && /* @__PURE__ */ import_react.default.createElement(
+      FakerConfigPopover,
+      {
+        config: prim.fakerConfig,
+        typeName: primKindToTypeName(prim.kind),
+        onChange: (cfg) => updatePrimitiveFakerConfig(i, cfg),
+        s
+      }
+    )));
+  })))), data.parameterMappings.length > 0 && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("h2", { style: s.h2, title: "How variables map to the source microflow parameters" }, "Parameter Mappings"), /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("thead", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("th", { style: { ...s.th, width: "40%" } }, "Parameter"), /* @__PURE__ */ import_react.default.createElement("th", { style: s.th }, "Mapped to"))), /* @__PURE__ */ import_react.default.createElement("tbody", null, data.parameterMappings.map((pm, i) => /* @__PURE__ */ import_react.default.createElement("tr", { key: i }, /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, pm.paramName), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("code", { style: { fontSize: "12px" } }, pm.variableExpression))))))), data.arrangeVariables && data.arrangeVariables.length > 0 && /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "12px", padding: "8px 12px", background: theme === "Dark" ? "#1a2a3a" : "#f0f7ff", border: `1px solid ${theme === "Dark" ? "#2a4a6a" : "#b3d4fc"}`, borderRadius: "3px", fontSize: "12px" } }, /* @__PURE__ */ import_react.default.createElement("strong", { style: { color: theme === "Dark" ? "#6dc6f7" : "#0070c0" } }, "Arrangement sub-microflow variables"), /* @__PURE__ */ import_react.default.createElement("p", { style: { ...s.muted, margin: "4px 0" } }, "These variables are set by SUB_ microflow calls and available in assertions:"), /* @__PURE__ */ import_react.default.createElement("ul", { style: { margin: "4px 0 0", paddingLeft: "20px" } }, data.arrangeVariables.map((v, i) => /* @__PURE__ */ import_react.default.createElement("li", { key: i }, /* @__PURE__ */ import_react.default.createElement("code", { style: { fontSize: "12px" } }, "$", v.name), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px" } }, "from ", v.source))))), data.objects.length > 0 && /* @__PURE__ */ import_react.default.createElement("div", { style: { marginBottom: "12px" } }, /* @__PURE__ */ import_react.default.createElement("label", { style: { fontSize: "12px", display: "flex", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement(
     "input",
     {
       type: "checkbox",
@@ -24213,29 +24569,38 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
       checked: data.useValidationFeedback,
       onChange: (e) => updateField("useValidationFeedback", e.target.checked)
     }
-  ), /* @__PURE__ */ import_react.default.createElement("strong", null, "Use validation feedback"), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px" } }, "Calls JA_RetrieveErrorsForObject per object")), data.useValidationFeedback && /* @__PURE__ */ import_react.default.createElement("div", { style: { ...s.muted, marginTop: "4px", paddingLeft: "20px" } }, "Available error lists in assertions:", data.objects.map((obj) => /* @__PURE__ */ import_react.default.createElement("span", { key: obj.variableName, style: { ...s.tag, marginLeft: "4px" } }, "$ErrorList_", obj.entityName)), /* @__PURE__ */ import_react.default.createElement("div", { style: { marginTop: "4px" } }, "e.g. ", /* @__PURE__ */ import_react.default.createElement("code", { style: { fontSize: "11px" } }, "length($ErrorList_", data.objects[0]?.entityName, ") = 0")))), /* @__PURE__ */ import_react.default.createElement("h2", { style: s.h2 }, "Assertion (UnitTesting.AssertUsingExpression)"), /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("tbody", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, width: "120px", fontWeight: 600 } }, "Expression"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
-    "input",
+  ), /* @__PURE__ */ import_react.default.createElement("strong", { title: "When enabled, adds a Java action call after the microflow to retrieve validation errors" }, "Use validation feedback"), /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, marginLeft: "8px" } }, "Calls JA_RetrieveErrorsForObject \u2014 use $ErrorList in assertions")), data.useValidationFeedback && /* @__PURE__ */ import_react.default.createElement("div", { style: { ...s.muted, marginTop: "4px", paddingLeft: "20px" } }, "Available error lists in assertions:", data.objects.map((obj) => /* @__PURE__ */ import_react.default.createElement("span", { key: obj.variableName, style: { ...s.tag, marginLeft: "4px" } }, "$ErrorList_", obj.entityName)), /* @__PURE__ */ import_react.default.createElement("div", { style: { marginTop: "4px" } }, "e.g. ", /* @__PURE__ */ import_react.default.createElement("code", { style: { fontSize: "11px" } }, "length($ErrorList_", data.objects[0]?.entityName, ") = 0")))), /* @__PURE__ */ import_react.default.createElement("h2", { style: { ...s.h2, display: "flex", alignItems: "center", justifyContent: "space-between" } }, /* @__PURE__ */ import_react.default.createElement("span", null, "Assertions (UnitTesting.AssertUsingExpression)"), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: addAssertion }, "+ Add assertion")), /* @__PURE__ */ import_react.default.createElement(AssertionTemplates, { returnTypeKind: data.returnTypeKind, s, onInsert: (expr, msg) => {
+    setData((prev) => ({
+      ...prev,
+      assertions: [...prev.assertions, { expression: expr, message: msg, stopOnFailure: false }]
+    }));
+  } }), data.assertions.map((assertion, ai) => /* @__PURE__ */ import_react.default.createElement("div", { key: ai, style: { marginBottom: "12px", paddingLeft: data.assertions.length > 1 ? "8px" : "0", borderLeft: data.assertions.length > 1 ? `3px solid ${theme === "Dark" ? "#444" : "#ddd"}` : "none" } }, data.assertions.length > 1 && /* @__PURE__ */ import_react.default.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "4px" } }, /* @__PURE__ */ import_react.default.createElement("span", { style: { ...s.muted, fontWeight: 600 } }, "Assertion ", ai + 1), /* @__PURE__ */ import_react.default.createElement("span", null, /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: () => moveAssertion(ai, -1), disabled: ai === 0, title: "Move up" }, "\u25B2"), /* @__PURE__ */ import_react.default.createElement("button", { style: s.btn, onClick: () => moveAssertion(ai, 1), disabled: ai === data.assertions.length - 1, title: "Move down" }, "\u25BC"), /* @__PURE__ */ import_react.default.createElement("button", { style: { ...s.btn, ...s.btnDanger }, onClick: () => removeAssertion(ai) }, "Remove"))), /* @__PURE__ */ import_react.default.createElement("table", { style: s.table }, /* @__PURE__ */ import_react.default.createElement("tbody", null, /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, width: "120px", fontWeight: 600 }, title: "A Mendix expression that must evaluate to true" }, "Expression"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
+    AutoTextArea,
     {
-      style: { ...s.input, ...data.assertExpression.trim() === "" ? s.inputError : {} },
-      value: data.assertExpression,
-      onChange: (e) => updateField("assertExpression", e.target.value)
+      style: s.textarea,
+      errorStyle: s.inputError,
+      value: assertion.expression,
+      onChange: (val) => updateAssertion(ai, "expression", val),
+      placeholder: "e.g. $Result != empty  or  $MyList[2]/Name = 'test'"
     }
-  ))), /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 } }, "Failure message"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
-    "input",
+  ))), /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 }, title: "Message shown when the assertion fails (wrap in single quotes)" }, "Failure message"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement(
+    AutoTextArea,
     {
-      style: { ...s.input, ...data.assertMessage.trim() === "" ? s.inputError : {} },
-      value: data.assertMessage,
-      onChange: (e) => updateField("assertMessage", e.target.value)
+      style: s.textarea,
+      errorStyle: s.inputError,
+      value: assertion.message,
+      onChange: (val) => updateAssertion(ai, "message", val),
+      placeholder: "e.g. 'Expected result to not be empty'"
     }
-  ))), /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 } }, "Stop on failure"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("label", { style: { fontSize: "12px", display: "flex", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement(
+  ))), /* @__PURE__ */ import_react.default.createElement("tr", null, /* @__PURE__ */ import_react.default.createElement("td", { style: { ...s.td, fontWeight: 600 }, title: "If true, test execution stops when this assertion fails" }, "Stop on failure"), /* @__PURE__ */ import_react.default.createElement("td", { style: s.td }, /* @__PURE__ */ import_react.default.createElement("label", { style: { fontSize: "12px", display: "flex", alignItems: "center" } }, /* @__PURE__ */ import_react.default.createElement(
     "input",
     {
       type: "checkbox",
       style: s.checkbox,
-      checked: data.stopOnFailure,
-      onChange: (e) => updateField("stopOnFailure", e.target.checked)
+      checked: assertion.stopOnFailure,
+      onChange: (e) => updateAssertion(ai, "stopOnFailure", e.target.checked)
     }
-  ), data.stopOnFailure ? "Yes" : "No"))))), hasErrors && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorBox }, /* @__PURE__ */ import_react.default.createElement("strong", null, "Please fix the following errors:"), /* @__PURE__ */ import_react.default.createElement("ul", { style: { margin: "4px 0 0", paddingLeft: "20px" } }, errors.map((err, i) => /* @__PURE__ */ import_react.default.createElement("li", { key: i }, err)))), /* @__PURE__ */ import_react.default.createElement("div", { style: s.footer }, data.editMode && /* @__PURE__ */ import_react.default.createElement(
+  ), assertion.stopOnFailure ? "Yes" : "No"))))))), hasErrors && /* @__PURE__ */ import_react.default.createElement("div", { style: s.errorBox }, /* @__PURE__ */ import_react.default.createElement("strong", null, "Please fix the following errors:"), /* @__PURE__ */ import_react.default.createElement("ul", { style: { margin: "4px 0 0", paddingLeft: "20px" } }, errors.map((err, i) => /* @__PURE__ */ import_react.default.createElement("li", { key: i }, err)))), /* @__PURE__ */ import_react.default.createElement("div", { style: s.footer }, data.editMode && /* @__PURE__ */ import_react.default.createElement(
     "button",
     {
       style: { ...s.btnPrimary, ...hasErrors || busy ? { opacity: 0.5, cursor: "not-allowed" } : {} },
@@ -24255,7 +24620,7 @@ function TestPreview({ initial, theme, onCreateMicroflows, onSaveExisting, onReg
 }
 var component = {
   async loaded(componentContext) {
-    const studioPro = t(componentContext);
+    const studioPro = era(componentContext);
     const root = (0, import_client.createRoot)(document.getElementById("root"));
     const prefs = await studioPro.ui.preferences.getPreferences();
     document.documentElement.style.colorScheme = prefs.theme === "Dark" ? "dark" : "light";
@@ -24265,7 +24630,7 @@ var component = {
     root.render(
       /* @__PURE__ */ import_react.default.createElement(import_react.StrictMode, null, /* @__PURE__ */ import_react.default.createElement("div", { style: loadingStyles.container }, /* @__PURE__ */ import_react.default.createElement("p", { style: loadingStyles.muted }, "Analyzing microflow...")))
     );
-    let resetBusy = null;
+    let onCompletion = null;
     await studioPro.ui.messagePassing.addMessageHandler(async (info) => {
       if (info.message.type === "previewData") {
         const previewData = info.message.data;
@@ -24290,14 +24655,14 @@ var component = {
               theme,
               onCreateMicroflows: handleCreate,
               onSaveExisting: handleSave,
-              onRegisterReset: (fn) => {
-                resetBusy = fn;
+              onRegisterCompletion: (fn) => {
+                onCompletion = fn;
               }
             }
           ))
         );
       } else if (info.message.type === "operationComplete") {
-        if (resetBusy) resetBusy();
+        if (onCompletion) onCompletion(info.message.createdUtId, info.message.createdUtName);
       }
     });
     await studioPro.ui.messagePassing.sendMessage({ type: "tabReady" });
