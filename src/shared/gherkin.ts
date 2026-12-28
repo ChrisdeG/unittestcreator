@@ -69,20 +69,24 @@ export function applyGherkinToPreview(
         applyGivenStep(step.text, updated);
     }
 
-    // Process Then steps → build assertion expression
+    // Process Then steps → build assertion entries (one per step)
     const thenSteps = parsed.steps.filter(s => s.resolvedKeyword === "Then");
     if (thenSteps.length > 0) {
-        const assertParts: string[] = [];
+        const scenarioLabel = parsed.scenario || parsed.feature;
+        const newAssertions: typeof updated.assertions = [];
         for (const step of thenSteps) {
             const expr = buildAssertFromThen(step.text, updated);
-            if (expr) assertParts.push(expr);
+            if (expr) {
+                newAssertions.push({
+                    expression: expr,
+                    message: `'${scenarioLabel}: ${step.text}'`,
+                    stopOnFailure: false,
+                });
+            }
         }
-        if (assertParts.length > 0) {
-            updated.assertExpression = assertParts.length === 1
-                ? assertParts[0]
-                : assertParts.map(p => `(${p})`).join(" and ");
+        if (newAssertions.length > 0) {
+            updated.assertions = newAssertions;
         }
-        updated.assertMessage = `'${parsed.scenario || parsed.feature}'`;
     }
 
     return updated;

@@ -1,8 +1,8 @@
 import type { StudioProApi, Microflows, DataTypes } from "@mendix/extensions-api";
-import { faker } from "@faker-js/faker";
+import { randomValueExpression, randomPrimitiveExpression } from "../shared/faker-values";
 import type {
     TestPreviewData, ObjectData, ListData, PrimitiveData,
-    ParameterMapping, AttributeValue,
+    ParameterMapping, AttributeValue, ParameterChange,
 } from "../shared/types";
 
 // ─── Internal types ─────────────────────────────────────────────────────────
@@ -88,7 +88,8 @@ export async function analyzeForPreview(
     const moduleName = mfInfo?.moduleName ?? "";
     const mfName = mfInfo?.name ?? "UnknownMicroflow";
 
-    const mxModule = await withTimeout(projectsApi.getModule(moduleName), 10000);
+    const modulesApi = studioPro.app.model.modules;
+    const mxModule = await withTimeout(modulesApi.getModule(moduleName), 10000);
     if (!mxModule) return null;
 
     // Read parameters from objectCollection
@@ -184,6 +185,24 @@ export async function analyzeForPreview(
             });
             parameterMappings.push({ paramName: param.name, variableExpression: `$${listVarName}` });
 
+        } else if (param.kind === "Enumeration" && param.enumerationName) {
+            if (!enumValueCache[param.enumerationName]) {
+                await preloadEnumValues(studioPro, [{ typeName: "DomainModels$EnumerationAttributeType", enumerationName: param.enumerationName }]);
+            }
+            const enumValues = enumValueCache[param.enumerationName] ?? [];
+            const varName = `Test${capitalize(param.name)}`;
+            const value = enumValues.length > 0
+                ? enumValues[Math.floor(Math.random() * enumValues.length)]
+                : "empty";
+            primitives.push({
+                variableName: varName,
+                kind: "Enumeration",
+                value,
+                enumerationName: param.enumerationName,
+                enumerationValues: enumValues,
+            });
+            parameterMappings.push({ paramName: param.name, variableExpression: `$${varName}` });
+
         } else if (param.kind !== "Other" && param.kind !== "Void" && param.kind !== "Enumeration") {
             const primKind = param.kind as PrimitiveData["kind"];
             const varName = `Test${capitalize(param.name)}`;
@@ -209,10 +228,12 @@ export async function analyzeForPreview(
         lists,
         primitives,
         parameterMappings,
-        assertExpression,
-        assertMessage: `'Assertion failed for ${sourceMfQualifiedName}'`,
+        assertions: [{
+            expression: assertExpression,
+            message: `'Assertion failed for ${sourceMfQualifiedName}'`,
+            stopOnFailure: false,
+        }],
         returnTypeKind: returnType.kind,
-        stopOnFailure: false,
         useValidationFeedback: false,
         gherkinText: "",
         editMode: false,
@@ -259,7 +280,8 @@ export async function parseExistingUtMicroflow(
     const moduleName = mfInfo?.moduleName ?? "";
     const mfName = mfInfo?.name ?? "";
 
-    const mxModule = await projectsApi.getModule(moduleName);
+    const modulesApi = studioPro.app.model.modules;
+    const mxModule = await modulesApi.getModule(moduleName);
     if (!mxModule) return null;
     const containerId = await getOrCreateFolder(projectsApi, mxModule.$ID, "UnitTests");
 
@@ -275,10 +297,9 @@ export async function parseExistingUtMicroflow(
     const parameterMappings: ParameterMapping[] = [];
     let sourceMfQualifiedName = "";
     let returnTypeKind = "Void";
-    let assertExpression = "true";
-    let assertMessage = `'Assertion failed'`;
-    let stopOnFailure = false;
     let useValidationFeedback = false;
+    let testNameFromAssert = "";
+    const assertions: import("../shared/types").AssertionEntry[] = [];
 
     // Track which variable names are added to lists (so we can separate list items from standalone objects)
     const listItemVarNames = new Set<string>();
@@ -309,10 +330,32 @@ export async function parseExistingUtMicroflow(
     // Second pass: build data structures
     const listItemsByList: Record<string, ObjectData[]> = {};
     const createdObjects: Record<string, ObjectData> = {};
+    // Track list index extraction activities for reverse-substitution
+    // rangeOutputVar → { sourceList, offset }
+    const rangeVars: Record<string, { sourceList: string; offset: number }> = {};
+    // headOutputVar → { sourceList, index (1-based) }
+    const headVars: Record<string, { sourceList: string; index: number }> = {};
 
     for (const act of activities) {
         const action = act.action;
         if (!action) continue;
+
+        if (action.$Type === "Microflows$ListOperationAction") {
+            const op = action.operation;
+            const outputVar: string = action.outputVariableName ?? "";
+            if (op?.$Type === "Microflows$ListRange") {
+                const offset = parseInt(String(op.customRange?.offsetExpression ?? "0"), 10);
+                rangeVars[outputVar] = { sourceList: op.listVariableName ?? "", offset };
+            }
+            if (op?.$Type === "Microflows$Head") {
+                const listVar: string = op.listVariableName ?? "";
+                if (rangeVars[listVar]) {
+                    headVars[outputVar] = { sourceList: rangeVars[listVar].sourceList, index: rangeVars[listVar].offset + 1 };
+                } else {
+                    headVars[outputVar] = { sourceList: listVar, index: 1 };
+                }
+            }
+        }
 
         if (action.$Type === "Microflows$CreateObjectAction") {
             const entity = action.entity ?? "";
@@ -323,14 +366,17 @@ export async function parseExistingUtMicroflow(
             if (attrs.length === 0 && modName && entName) {
                 const dmAttrs = await getEntityAttributes(studioPro, modName, entName, entity);
                 await preloadEnumValues(studioPro, dmAttrs);
-                attrs = dmAttrs.map(a => ({
-                    name: a.name,
-                    qualifiedName: a.qualifiedName,
-                    typeName: a.typeName,
-                    value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationName: a.enumerationName }),
-                    enumerationName: a.enumerationName,
-                    enumerationValues: a.enumerationName ? enumValueCache[a.enumerationName] : undefined,
-                }));
+                attrs = dmAttrs.map(a => {
+                    const enumerationValues = a.enumerationName ? enumValueCache[a.enumerationName] : undefined;
+                    return {
+                        name: a.name,
+                        qualifiedName: a.qualifiedName,
+                        typeName: a.typeName,
+                        value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationValues }),
+                        enumerationName: a.enumerationName,
+                        enumerationValues,
+                    };
+                });
             }
 
             const objData: ObjectData = {
@@ -363,7 +409,20 @@ export async function parseExistingUtMicroflow(
         if (action.$Type === "Microflows$CreateVariableAction") {
             const varType = action.variableType?.$Type ?? "";
             const kind = dataTypeToKind(varType);
-            if (kind !== "Other" && kind !== "Void") {
+            if (kind === "Enumeration") {
+                const enumName: string = (action.variableType as any)?.enumeration ?? "";
+                if (enumName) {
+                    await preloadEnumValues(studioPro, [{ typeName: "DomainModels$EnumerationAttributeType", enumerationName: enumName }]);
+                }
+                const enumValues = enumName ? (enumValueCache[enumName] ?? []) : [];
+                primitives.push({
+                    variableName: action.variableName ?? "",
+                    kind: "Enumeration",
+                    value: action.initialValue ?? "",
+                    enumerationName: enumName,
+                    enumerationValues: enumValues,
+                });
+            } else if (kind !== "Other" && kind !== "Void") {
                 primitives.push({
                     variableName: action.variableName ?? "",
                     kind: kind as PrimitiveData["kind"],
@@ -382,14 +441,33 @@ export async function parseExistingUtMicroflow(
             const calledMf = call?.microflow ?? "";
 
             if (calledMf === "UnitTesting.AssertUsingExpression") {
-                // Parse assert parameters
                 const mappings = safeArray(call?.parameterMappings);
+                let expr = "true", msg = "'Assertion failed'", stop = false;
                 for (const m of mappings) {
                     const param = (m.parameter ?? "") as string;
-                    if (param.endsWith(".Expression")) assertExpression = m.argument ?? "true";
-                    else if (param.endsWith(".FailureMessage")) assertMessage = m.argument ?? "";
-                    else if (param.endsWith(".StopOnFailure")) stopOnFailure = (m.argument ?? "false") === "true";
+                    if (param.endsWith(".Expression")) expr = m.argument ?? "true";
+                    else if (param.endsWith(".FailureMessage")) msg = m.argument ?? "";
+                    else if (param.endsWith(".StopOnFailure")) stop = (m.argument ?? "false") === "true";
+                    else if (param.endsWith(".Name")) {
+                        const raw = m.argument ?? "";
+                        if (!testNameFromAssert) {
+                            testNameFromAssert = raw.startsWith("'") && raw.endsWith("'") ? raw.slice(1, -1) : raw;
+                        }
+                    }
                 }
+                // Reverse-substitute head variables back to $List.at(N) syntax
+                for (const [headVar, info] of Object.entries(headVars)) {
+                    const varRef = `$${headVar}/`;
+                    const replacement = `$${info.sourceList}.at(${info.index}).`;
+                    if (expr.includes(varRef)) expr = expr.split(varRef).join(replacement);
+                    if (msg.includes(varRef)) msg = msg.split(varRef).join(replacement);
+                    // Also handle bare $headVar (no attribute access)
+                    const bareRef = `$${headVar}`;
+                    const bareReplacement = `$${info.sourceList}.at(${info.index})`;
+                    if (expr.includes(bareRef)) expr = expr.split(bareRef).join(bareReplacement);
+                    if (msg.includes(bareRef)) msg = msg.split(bareRef).join(bareReplacement);
+                }
+                assertions.push({ expression: expr, message: msg, stopOnFailure: stop });
             } else if (calledMf !== "") {
                 // This is the call to the source microflow
                 sourceMfQualifiedName = calledMf;
@@ -423,19 +501,22 @@ export async function parseExistingUtMicroflow(
         if (templateAttrs.length === 0 && modName && entName) {
             const dmAttrs = await getEntityAttributes(studioPro, modName, entName, entity);
             await preloadEnumValues(studioPro, dmAttrs);
-            templateAttrs = dmAttrs.map(a => ({
-                name: a.name,
-                qualifiedName: a.qualifiedName,
-                typeName: a.typeName,
-                value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationName: a.enumerationName }),
-                enumerationName: a.enumerationName,
-                enumerationValues: a.enumerationName ? enumValueCache[a.enumerationName] : undefined,
-            }));
+            templateAttrs = dmAttrs.map(a => {
+                const enumerationValues = a.enumerationName ? enumValueCache[a.enumerationName] : undefined;
+                return {
+                    name: a.name,
+                    qualifiedName: a.qualifiedName,
+                    typeName: a.typeName,
+                    value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationValues }),
+                    enumerationName: a.enumerationName,
+                    enumerationValues,
+                };
+            });
 
             // If there are items but they had empty attributes, enrich them too
             for (const item of items) {
                 if (item.attributes.length === 0) {
-                    item.attributes = templateAttrs.map(a => ({ ...a, value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationName: a.enumerationName }) }));
+                    item.attributes = templateAttrs.map(a => ({ ...a, value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationValues: a.enumerationValues }) }));
                 }
             }
         }
@@ -446,7 +527,7 @@ export async function parseExistingUtMicroflow(
                 variableName: `New${entName}_1`,
                 entityQualifiedName: entity,
                 entityName: entName ?? "",
-                attributes: templateAttrs.map(a => ({ ...a, value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationName: a.enumerationName }) })),
+                attributes: templateAttrs.map(a => ({ ...a, value: randomValueExpression({ name: a.name, typeName: a.typeName, enumerationValues: a.enumerationValues }) })),
             });
         }
 
@@ -462,8 +543,34 @@ export async function parseExistingUtMicroflow(
     // Determine return type from the microflow's own return type
     const rtKind = dataTypeToKind(mf.microflowReturnType?.$Type ?? "");
 
-    return {
-        testName,
+    // Ensure at least one assertion entry
+    if (assertions.length === 0) {
+        assertions.push({ expression: "true", message: "'Assertion failed'", stopOnFailure: false });
+    }
+
+    // Detect parameter changes in the source microflow
+    const parameterChanges = sourceMfQualifiedName
+        ? await detectParameterChanges(studioPro, sourceMfQualifiedName, parameterMappings)
+        : [];
+
+    // Detect arrangement sub-microflow calls (SUB_ prefixed calls that return variables)
+    const arrangeVariables = detectArrangeVariables(activities);
+
+    // Restore faker configs from annotation
+    const annotations = allObjects.filter((o: any) => o.$Type === "Microflows$Annotation");
+    let fakerMeta: FakerConfigMeta | null = null;
+    for (const ann of annotations) {
+        const caption: string = ann.caption ?? "";
+        if (caption.startsWith("__FAKER_CONFIG__")) {
+            try {
+                fakerMeta = JSON.parse(caption.slice("__FAKER_CONFIG__".length));
+            } catch { /* ignore malformed */ }
+            break;
+        }
+    }
+
+    const result: TestPreviewData = {
+        testName: testNameFromAssert || testName,
         subName: `SUB_SetupTestData_${testName}`,
         utName: mfName,
         moduleName,
@@ -473,15 +580,152 @@ export async function parseExistingUtMicroflow(
         lists,
         primitives,
         parameterMappings,
-        assertExpression,
-        assertMessage,
+        assertions,
         returnTypeKind: rtKind !== "Other" ? rtKind : returnTypeKind,
-        stopOnFailure,
         useValidationFeedback,
         gherkinText: "",
         editMode: true,
         existingUtId: documentId,
+        parameterChanges: parameterChanges.length > 0 ? parameterChanges : undefined,
+        arrangeVariables: arrangeVariables.length > 0 ? arrangeVariables : undefined,
     };
+
+    if (fakerMeta) applyFakerConfigs(result, fakerMeta);
+
+    return result;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PHASE 1c: Detect parameter changes in the source microflow
+// ═════════════════════════════════════════════════════════════════════════════
+
+async function detectParameterChanges(
+    studioPro: StudioProApi,
+    sourceMfQualifiedName: string,
+    existingMappings: ParameterMapping[]
+): Promise<ParameterChange[]> {
+    try {
+        const [modName, mfName] = sourceMfQualifiedName.split(".");
+        if (!modName || !mfName) return [];
+
+        const microflowsApi = studioPro.app.model.microflows;
+        const allUnitsInfo = await withTimeout(microflowsApi.getUnitsInfo(), 5000);
+        const mfInfo = allUnitsInfo.find(u => u.moduleName === modName && u.name === mfName);
+        if (!mfInfo) return [];
+
+        const sourceMfs = await withTimeout(microflowsApi.loadAll(u => u.$ID === mfInfo.$ID, 1), 5000);
+        const sourceMf = sourceMfs[0];
+        if (!sourceMf) return [];
+
+        const allObjects = safeArray(sourceMf.objectCollection?.objects);
+        const parameterObjects = allObjects.filter(
+            (obj: any) => obj.$Type === "Microflows$MicroflowParameterObject"
+        );
+
+        const currentParams = new Map<string, any>();
+        for (const p of parameterObjects) {
+            currentParams.set(p.name as string, p);
+        }
+        const existingParamNames = new Set(existingMappings.map(m => m.paramName));
+
+        const changes: ParameterChange[] = [];
+
+        // Added parameters
+        for (const [paramName, paramObj] of currentParams) {
+            if (existingParamNames.has(paramName)) continue;
+
+            const info = await analyzeParameter(
+                { name: paramName, parameterType: paramObj.variableType },
+                studioPro
+            );
+
+            const change: ParameterChange = { type: "added", paramName };
+
+            if (info.kind === "Object" && info.entityQualifiedName && info.entityName) {
+                await preloadEnumValues(studioPro, info.attributes ?? []);
+                const attrs = generateAttributeValues(info.attributes ?? []);
+                const varName = `New${info.entityName}`;
+                change.addedObject = {
+                    variableName: varName,
+                    entityQualifiedName: info.entityQualifiedName,
+                    entityName: info.entityName,
+                    attributes: attrs,
+                };
+                change.addedMapping = { paramName, variableExpression: `$${varName}` };
+            } else if (info.kind === "List" && info.entityQualifiedName && info.entityName) {
+                await preloadEnumValues(studioPro, info.attributes ?? []);
+                const templateAttrs = generateAttributeValues(info.attributes ?? []);
+                const listVarName = `New${info.entityName}List`;
+                const items: ObjectData[] = [{
+                    variableName: `New${info.entityName}_1`,
+                    entityQualifiedName: info.entityQualifiedName,
+                    entityName: info.entityName,
+                    attributes: generateAttributeValues(info.attributes ?? []),
+                }];
+                change.addedList = {
+                    variableName: listVarName,
+                    entityQualifiedName: info.entityQualifiedName,
+                    entityName: info.entityName,
+                    items,
+                    templateAttributes: templateAttrs,
+                };
+                change.addedMapping = { paramName, variableExpression: `$${listVarName}` };
+            } else if (info.kind === "Enumeration" && info.enumerationName) {
+                if (!enumValueCache[info.enumerationName]) {
+                    await preloadEnumValues(studioPro, [{ typeName: "DomainModels$EnumerationAttributeType", enumerationName: info.enumerationName }]);
+                }
+                const enumValues = enumValueCache[info.enumerationName] ?? [];
+                const varName = `Test${capitalize(paramName)}`;
+                change.addedPrimitive = {
+                    variableName: varName,
+                    kind: "Enumeration",
+                    value: enumValues.length > 0 ? enumValues[Math.floor(Math.random() * enumValues.length)] : "empty",
+                    enumerationName: info.enumerationName,
+                    enumerationValues: enumValues,
+                };
+                change.addedMapping = { paramName, variableExpression: `$${varName}` };
+            } else if (info.kind !== "Other" && info.kind !== "Void" && info.kind !== "Enumeration") {
+                const primKind = info.kind as PrimitiveData["kind"];
+                const varName = `Test${capitalize(paramName)}`;
+                change.addedPrimitive = {
+                    variableName: varName,
+                    kind: primKind,
+                    value: randomPrimitiveExpression(primKind, paramName),
+                };
+                change.addedMapping = { paramName, variableExpression: `$${varName}` };
+            }
+
+            changes.push(change);
+        }
+
+        // Removed parameters
+        for (const mapping of existingMappings) {
+            if (!currentParams.has(mapping.paramName)) {
+                changes.push({ type: "removed", paramName: mapping.paramName });
+            }
+        }
+
+        return changes;
+    } catch {
+        return [];
+    }
+}
+
+function detectArrangeVariables(activities: any[]): Array<{ name: string; source: string }> {
+    const result: Array<{ name: string; source: string }> = [];
+    for (const act of activities) {
+        const action = act.action;
+        if (!action || action.$Type !== "Microflows$MicroflowCallAction") continue;
+        const calledMf: string = action.microflowCall?.microflow ?? "";
+        if (!calledMf) continue;
+        const mfShort = calledMf.split(".").pop() ?? "";
+        if (!/^SUB_/i.test(mfShort)) continue;
+        if (calledMf === "UnitTesting.AssertUsingExpression") continue;
+        if (action.useReturnVariable && action.outputVariableName) {
+            result.push({ name: action.outputVariableName, source: calledMf });
+        }
+    }
+    return result;
 }
 
 async function parseAttributeValues(
@@ -552,7 +796,7 @@ async function parseAttributeValues(
 export async function buildMicroflows(
     studioPro: StudioProApi,
     data: TestPreviewData
-): Promise<void> {
+): Promise<{ id: string; name: string }> {
     const api = studioPro.app.model.microflows;
 
     // Ensure unique name
@@ -570,6 +814,8 @@ export async function buildMicroflows(
         "info",
         `Unit test microflow created: ${utName}`
     );
+
+    return { id: utMf.$ID, name: utName };
 }
 
 export async function saveExistingUtMicroflow(
@@ -621,11 +867,13 @@ async function act(api: MicroflowsApi, mf: LoadedMicroflow, action: any, x: numb
     return a;
 }
 
-async function flow(mf: LoadedMicroflow, origin: { $ID: string }, dest: { $ID: string }) {
-    return mf.addSequenceFlow({
+async function flow(api: MicroflowsApi, mf: LoadedMicroflow, origin: { $ID: string }, dest: { $ID: string }) {
+    const sf = await api.createElement<Microflows.SequenceFlow>("Microflows$SequenceFlow", {
         originConnectionIndex: 1, originId: origin.$ID,
         destinationConnectionIndex: 3, destinationId: dest.$ID,
     });
+    mf.flows.push(sf);
+    return sf;
 }
 
 async function end(api: MicroflowsApi, mf: LoadedMicroflow, x: number, returnValue: string) {
@@ -661,7 +909,7 @@ async function buildCreateObject(
     }
 
     const a = await act(api, mf, ca, x.val);
-    await flow(mf, prev.ref, a);
+    await flow(api, mf, prev.ref, a);
     prev.ref = a;
 }
 
@@ -679,9 +927,12 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
         cva.variableName = prim.variableName;
         cva.initialValue = prim.value;
         const vt = await api.createElement<DataTypes.DataType>(kindToDataType(prim.kind) as DataTypes.DataType["$Type"], {});
+        if (prim.kind === "Enumeration" && prim.enumerationName) {
+            (vt as any).enumeration = prim.enumerationName;
+        }
         cva.variableType = vt;
         const va = await act(api, mf, cva, x.val);
-        await flow(mf, prev.ref, va);
+        await flow(api, mf, prev.ref, va);
         prev.ref = va;
     }
 
@@ -697,7 +948,7 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
         cla.entity = list.entityQualifiedName;
         cla.outputVariableName = list.variableName;
         const la = await act(api, mf, cla, x.val);
-        await flow(mf, prev.ref, la);
+        await flow(api, mf, prev.ref, la);
         prev.ref = la;
 
         for (const item of list.items) {
@@ -709,7 +960,7 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
             addAction.value = `$${item.variableName}`;
             addAction.type = "Add";
             const aa = await act(api, mf, addAction, x.val);
-            await flow(mf, prev.ref, aa);
+            await flow(api, mf, prev.ref, aa);
             prev.ref = aa;
         }
     }
@@ -736,13 +987,12 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
     callAction.outputVariableName = hasReturn ? "Result" : "";
 
     const callAct = await act(api, mf, callAction, x.val);
-    await flow(mf, prev.ref, callAct);
+    await flow(api, mf, prev.ref, callAct);
     prev.ref = callAct;
 
     // Annotation left-aligned above the first action showing which microflow is asserted
-    const callAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {});
     const callCaption = `Asserting microflow: ${data.sourceMfQualifiedName}`;
-    callAnnotation.caption = callCaption;
+    const callAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: callCaption });
     const callAnnotationWidth = Math.max(200, callCaption.length * 7);
     const firstActionLeft = (START_X + STEP) - ACTIVITY_SIZE.width / 2;
     callAnnotation.relativeMiddlePoint = { x: firstActionLeft + callAnnotationWidth / 2, y: Y - 100 };
@@ -774,62 +1024,93 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
         jaActivity.autoGenerateCaption = true;
         mf.objectCollection.objects.push(jaActivity);
 
-        await flow(mf, prev.ref, jaActivity);
+        await flow(api, mf, prev.ref, jaActivity);
         prev.ref = jaActivity;
     }
 
-    // Assert — create all mappings first, then the call
-    x.val += STEP;
+    // Assertions — one AssertUsingExpression call per entry
+    // Track list index expansions across all assertions so the same $Var[N] reuses its activity
+    const listIndexEmitted = new Map<string, string>();
+    const usedVarNames = new Set<string>([
+        ...data.objects.map(o => o.variableName),
+        ...data.lists.flatMap(l => [l.variableName, ...l.items.map(i => i.variableName)]),
+        ...data.primitives.map(p => p.variableName),
+        ...(hasReturn ? ["Result"] : []),
+    ]);
 
-    const nameMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
-    nameMap.parameter = "UnitTesting.AssertUsingExpression.Name";
-    nameMap.argument = `'${data.testName}'`;
+    for (let ai = 0; ai < data.assertions.length; ai++) {
+        const assertion = data.assertions[ai];
 
-    const valMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
-    valMap.parameter = "UnitTesting.AssertUsingExpression.Expression";
-    valMap.argument = data.assertExpression;
+        // Expand $List[N] references into ListRange + Head activities
+        const { refs, rewritten } = extractListIndexRefs(assertion.expression, listIndexEmitted, usedVarNames);
+        if (refs.length > 0) {
+            await emitListIndexActivities(api, mf, refs, x, prev);
+        }
+        const resolvedExpression = rewritten;
 
-    const msgMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
-    msgMap.parameter = "UnitTesting.AssertUsingExpression.FailureMessage";
-    msgMap.argument = data.assertMessage;
+        x.val += STEP;
 
-    const stopMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
-    stopMap.parameter = "UnitTesting.AssertUsingExpression.StopOnFailure";
-    stopMap.argument = data.stopOnFailure ? "true" : "false";
+        const assertName = data.assertions.length === 1
+            ? `'${data.testName}'`
+            : `'${data.testName} - Assertion ${ai + 1}'`;
 
-    const assertCall = await api.createElement<Microflows.MicroflowCall>("Microflows$MicroflowCall", {});
-    assertCall.microflow = "UnitTesting.AssertUsingExpression";
-    assertCall.parameterMappings.push(nameMap);
-    assertCall.parameterMappings.push(valMap);
-    assertCall.parameterMappings.push(msgMap);
-    assertCall.parameterMappings.push(stopMap);
+        const nameMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
+        nameMap.parameter = "UnitTesting.AssertUsingExpression.Name";
+        nameMap.argument = assertName;
 
-    const assertAction = await api.createElement<Microflows.MicroflowCallAction>("Microflows$MicroflowCallAction", {});
-    assertAction.microflowCall = assertCall;
-    assertAction.useReturnVariable = false;
-    assertAction.outputVariableName = "";
+        const valMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
+        valMap.parameter = "UnitTesting.AssertUsingExpression.Expression";
+        valMap.argument = resolvedExpression;
 
-    const assertAct = await act(api, mf, assertAction, x.val);
-    await flow(mf, prev.ref, assertAct);
-    prev.ref = assertAct;
+        const msgMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
+        msgMap.parameter = "UnitTesting.AssertUsingExpression.FailureMessage";
+        msgMap.argument = assertion.message;
 
-    // Annotation above the assert activity showing the expression
-    const annotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {});
-    const caption = `Assert: ${data.assertExpression}`;
-    annotation.caption = caption;
-    const annotationWidth = Math.max(200, caption.length * 7);
-    annotation.relativeMiddlePoint = { x: x.val, y: Y - 100 };
-    annotation.size = { width: annotationWidth, height: 40 };
-    mf.objectCollection.objects.push(annotation);
+        const stopMap = await api.createElement<Microflows.MicroflowCallParameterMapping>("Microflows$MicroflowCallParameterMapping", {});
+        stopMap.parameter = "UnitTesting.AssertUsingExpression.StopOnFailure";
+        stopMap.argument = assertion.stopOnFailure ? "true" : "false";
+
+        const assertCall = await api.createElement<Microflows.MicroflowCall>("Microflows$MicroflowCall", {});
+        assertCall.microflow = "UnitTesting.AssertUsingExpression";
+        assertCall.parameterMappings.push(nameMap);
+        assertCall.parameterMappings.push(valMap);
+        assertCall.parameterMappings.push(msgMap);
+        assertCall.parameterMappings.push(stopMap);
+
+        const assertAction = await api.createElement<Microflows.MicroflowCallAction>("Microflows$MicroflowCallAction", {});
+        assertAction.microflowCall = assertCall;
+        assertAction.useReturnVariable = false;
+        assertAction.outputVariableName = "";
+
+        const assertAct = await act(api, mf, assertAction, x.val);
+        await flow(api, mf, prev.ref, assertAct);
+        prev.ref = assertAct;
+
+        const caption = `Assert ${ai + 1}: ${assertion.expression}`;
+        const annotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption });
+        const annotationWidth = Math.max(200, caption.length * 7);
+        annotation.relativeMiddlePoint = { x: x.val, y: Y - 100 };
+        annotation.size = { width: annotationWidth, height: 40 };
+        mf.objectCollection.objects.push(annotation);
+    }
 
     // Gherkin annotation (top-left, if provided)
     if (data.gherkinText.trim()) {
-        const gherkinAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {});
-        gherkinAnnotation.caption = data.gherkinText.trim();
+        const gherkinAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: data.gherkinText.trim() });
         const lines = data.gherkinText.trim().split("\n").length;
         gherkinAnnotation.relativeMiddlePoint = { x: START_X + STEP, y: Y - 120 - (lines * 8) };
         gherkinAnnotation.size = { width: 350, height: Math.max(60, lines * 16 + 20) };
         mf.objectCollection.objects.push(gherkinAnnotation);
+    }
+
+    // Faker config annotation (hidden, bottom-right, stores config for round-tripping)
+    const fakerMeta = collectFakerConfigs(data);
+    if (fakerMeta) {
+        const metaCaption = `__FAKER_CONFIG__${JSON.stringify(fakerMeta)}`;
+        const metaAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: metaCaption });
+        metaAnnotation.relativeMiddlePoint = { x: x.val + STEP, y: Y + 200 };
+        metaAnnotation.size = { width: 10, height: 10 };
+        mf.objectCollection.objects.push(metaAnnotation);
     }
 
     // End event
@@ -837,7 +1118,178 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
     const endEvent = await end(api, mf, x.val, "true");
     const rt = await api.createElement<DataTypes.BooleanType>("DataTypes$BooleanType", {});
     mf.microflowReturnType = rt;
-    await flow(mf, prev.ref, endEvent);
+    await flow(api, mf, prev.ref, endEvent);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// List index expansion: $Var[N]/Attr → ListRange + Head activities
+// ═════════════════════════════════════════════════════════════════════════════
+
+interface ListIndexRef {
+    listVar: string;
+    index: number;
+    outputVar: string;
+    rangeVar?: string;
+}
+
+function extractListIndexRefs(
+    expression: string,
+    emitted: Map<string, string>,
+    usedVarNames: Set<string>
+): { refs: ListIndexRef[]; rewritten: string } {
+    const refs: ListIndexRef[] = [];
+
+    // Matches: $Var[N], $Var.at(N)
+    // Followed optionally by / or . for attribute access (kept in output)
+    const pattern = /\$([A-Za-z_]\w*)(?:\[(\d+)\]|\.at\((\d+)\))([./])?/g;
+
+    const rewritten = expression.replace(
+        pattern,
+        (_match, varName: string, bracketIdx: string | undefined, dotAtIdx: string | undefined, separator: string | undefined) => {
+            const idxStr = bracketIdx ?? dotAtIdx;
+            if (!idxStr) return _match;
+
+            const key = `${varName}[${idxStr}]`;
+            if (emitted.has(key)) return `$${emitted.get(key)!}${separator === "." ? "/" : separator ?? ""}`;
+
+            const idx = Math.max(1, parseInt(idxStr, 10));
+            let outputVar = `${varName}_Item${idx}`;
+            while (usedVarNames.has(outputVar)) outputVar += "_";
+            usedVarNames.add(outputVar);
+
+            let rangeVar: string | undefined;
+            if (idx > 1) {
+                rangeVar = `${varName}_Range${idx}`;
+                while (usedVarNames.has(rangeVar)) rangeVar += "_";
+                usedVarNames.add(rangeVar);
+            }
+
+            emitted.set(key, outputVar);
+            refs.push({ listVar: varName, index: idx, outputVar, rangeVar });
+            // Normalise .attribute to /attribute (Mendix path syntax)
+            return `$${outputVar}${separator === "." ? "/" : separator ?? ""}`;
+        }
+    );
+
+    return { refs, rewritten };
+}
+
+async function emitListIndexActivities(
+    api: MicroflowsApi,
+    mf: LoadedMicroflow,
+    refs: ListIndexRef[],
+    x: { val: number },
+    prev: { ref: any }
+): Promise<void> {
+    for (const ref of refs) {
+        if (ref.index > 1 && ref.rangeVar) {
+            x.val += STEP;
+            const customRange = await api.createElement<Microflows.CustomRange>("Microflows$CustomRange", {});
+            customRange.limitExpression = "1";
+            customRange.offsetExpression = String(ref.index - 1);
+
+            const rangeOp = await api.createElement<Microflows.ListRange>("Microflows$ListRange", {});
+            rangeOp.listVariableName = ref.listVar;
+            rangeOp.customRange = customRange;
+
+            const rangeAction = await api.createElement<Microflows.ListOperationAction>("Microflows$ListOperationAction", {});
+            rangeAction.operation = rangeOp;
+            rangeAction.outputVariableName = ref.rangeVar;
+
+            const rangeAct = await act(api, mf, rangeAction, x.val);
+            await flow(api, mf, prev.ref, rangeAct);
+            prev.ref = rangeAct;
+        }
+
+        x.val += STEP;
+        const headOp = await api.createElement<Microflows.Head>("Microflows$Head", {});
+        headOp.listVariableName = ref.rangeVar ?? ref.listVar;
+
+        const headAction = await api.createElement<Microflows.ListOperationAction>("Microflows$ListOperationAction", {});
+        headAction.operation = headOp;
+        headAction.outputVariableName = ref.outputVar;
+
+        const headAct = await act(api, mf, headAction, x.val);
+        await flow(api, mf, prev.ref, headAct);
+        prev.ref = headAct;
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Faker config round-tripping
+// ═════════════════════════════════════════════════════════════════════════════
+
+import type { FakerConfig } from "../shared/types";
+
+interface FakerConfigMeta {
+    objects?: Record<string, Record<string, FakerConfig>>;
+    lists?: Record<string, Record<string, FakerConfig>>;
+    primitives?: Record<string, FakerConfig>;
+}
+
+function collectFakerConfigs(data: TestPreviewData): FakerConfigMeta | null {
+    const meta: FakerConfigMeta = {};
+    let hasAny = false;
+
+    for (const obj of data.objects) {
+        for (const attr of obj.attributes) {
+            if (attr.fakerConfig) {
+                if (!meta.objects) meta.objects = {};
+                if (!meta.objects[obj.variableName]) meta.objects[obj.variableName] = {};
+                meta.objects[obj.variableName][attr.name] = attr.fakerConfig;
+                hasAny = true;
+            }
+        }
+    }
+    for (const list of data.lists) {
+        for (const item of list.items) {
+            for (const attr of item.attributes) {
+                if (attr.fakerConfig) {
+                    if (!meta.lists) meta.lists = {};
+                    if (!meta.lists[list.variableName]) meta.lists[list.variableName] = {};
+                    meta.lists[list.variableName][attr.name] = attr.fakerConfig;
+                    hasAny = true;
+                }
+            }
+        }
+    }
+    for (const prim of data.primitives) {
+        if (prim.fakerConfig) {
+            if (!meta.primitives) meta.primitives = {};
+            meta.primitives[prim.variableName] = prim.fakerConfig;
+            hasAny = true;
+        }
+    }
+
+    return hasAny ? meta : null;
+}
+
+function applyFakerConfigs(data: TestPreviewData, meta: FakerConfigMeta): void {
+    if (meta.objects) {
+        for (const obj of data.objects) {
+            const objCfg = meta.objects[obj.variableName];
+            if (!objCfg) continue;
+            for (const attr of obj.attributes) {
+                if (objCfg[attr.name]) attr.fakerConfig = objCfg[attr.name];
+            }
+        }
+    }
+    if (meta.lists) {
+        for (const list of data.lists) {
+            const listCfg = meta.lists[list.variableName];
+            if (!listCfg) continue;
+            for (const item of list.items) {
+                for (const attr of item.attributes) {
+                    if (listCfg[attr.name]) attr.fakerConfig = listCfg[attr.name];
+                }
+            }
+        }
+    }
+    if (meta.primitives) {
+        for (const prim of data.primitives) {
+            if (meta.primitives[prim.variableName]) prim.fakerConfig = meta.primitives[prim.variableName];
+        }
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -926,18 +1378,21 @@ async function getEntityAttributes(
 
 
 function generateAttributeValues(attrs: InternalAttrInfo[]): AttributeValue[] {
-    return attrs.map(attr => ({
-        name: attr.name,
-        qualifiedName: attr.qualifiedName,
-        typeName: attr.typeName,
-        value: randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationName: attr.enumerationName }),
-        enumerationName: attr.enumerationName,
-        enumerationValues: attr.enumerationName ? enumValueCache[attr.enumerationName] : undefined,
-    }));
+    return attrs.map(attr => {
+        const enumerationValues = attr.enumerationName ? enumValueCache[attr.enumerationName] : undefined;
+        return {
+            name: attr.name,
+            qualifiedName: attr.qualifiedName,
+            typeName: attr.typeName,
+            value: randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues }),
+            enumerationName: attr.enumerationName,
+            enumerationValues,
+        };
+    });
 }
 
 function regenerateAttributeValue(attr: AttributeValue): string | null {
-    return randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationName: attr.enumerationName });
+    return randomValueExpression({ name: attr.name, typeName: attr.typeName, enumerationValues: attr.enumerationValues });
 }
 
 async function getOrCreateFolder(
@@ -971,6 +1426,7 @@ function kindToDataType(kind: string): string {
         "Decimal": "DataTypes$DecimalType",
         "String": "DataTypes$StringType",
         "DateTime": "DataTypes$DateTimeType",
+        "Enumeration": "DataTypes$EnumerationType",
     };
     return map[kind] ?? "DataTypes$StringType";
 }
@@ -989,102 +1445,6 @@ function claimUniqueName(baseName: string, existingNames: Set<string | undefined
     const uniqueName = `${baseName}_${suffix}`;
     existingNames.add(uniqueName);
     return uniqueName;
-}
-
-// ─── Faker field patterns & generators ──────────────────────────────────────
-
-const STRING_FIELD_PATTERNS: Array<{ pattern: RegExp; generate: () => string }> = [
-    // EN + NL + DE + FR + ES + IT
-    { pattern: /^(full_?name|display_?name|person_?name|voornaam_?achternaam|nombre_?completo|nom_?complet|nome_?completo|vollst[aä]ndiger_?name)$/i, generate: () => faker.person.fullName() },
-    { pattern: /^(first_?name|given_?name|voornaam|vorname|pr[eé]nom|nombre|nome)$/i,            generate: () => faker.person.firstName() },
-    { pattern: /^(last_?name|surname|family_?name|achternaam|nachname|nom_?de_?famille|apellido|cognome)$/i, generate: () => faker.person.lastName() },
-    { pattern: /^(prefix|title|salutation|aanhef|anrede|civilit[eé]|tratamiento|titolo)$/i,      generate: () => faker.person.prefix() },
-    { pattern: /^(suffix)$/i,                                      generate: () => faker.person.suffix() },
-    { pattern: /^(job_?title|function_?title|functie|berufsbezeichnung|titre_?du_?poste|puesto|qualifica)$/i, generate: () => faker.person.jobTitle() },
-    { pattern: /e_?mail|correo/i,                                  generate: () => faker.internet.email() },
-    { pattern: /phone|telefoon|mobile|mobiel|fax|telefon|t[eé]l[eé]phone|tel[eé]fono|cellulare|handy|portable|m[oó]vil/i, generate: () => faker.phone.number() },
-    { pattern: /^(website|homepage|web|url|sitio_?web|site_?web|sito_?web|webseite)$/i, generate: () => faker.internet.url() },
-    { pattern: /^(street|straat|street_?name|address_?line_?1|stra[sß]e|rue|calle|via)$/i, generate: () => faker.location.street() },
-    { pattern: /^(house_?number|number|huisnummer|nr|hausnummer|num[eé]ro|n[uú]mero)$/i, generate: () => String(faker.number.int({ min: 1, max: 999 })) },
-    { pattern: /^(city|stad|plaats|town|stadt|ort|ville|ciudad|citt[aà])$/i, generate: () => faker.location.city() },
-    { pattern: /^(state|province|provincie|bundesland|r[eé]gion|provincia|regione)$/i, generate: () => faker.location.state() },
-    { pattern: /^(country|land|pays|pa[ií]s|paese)$/i,            generate: () => faker.location.country() },
-    { pattern: /^(country_?code|land_?code|code_?pays|c[oó]digo_?pa[ií]s|codice_?paese)$/i, generate: () => faker.location.countryCode() },
-    { pattern: /zip|postal|postcode|postleitzahl|plz|code_?postal|c[oó]digo_?postal|codice_?postale|cap$/i, generate: () => faker.location.zipCode() },
-    { pattern: /address|adres|adresse|direcci[oó]n|indirizzo/i,   generate: () => faker.location.streetAddress() },
-    { pattern: /^(latitude|lat|breitengrad|latitud|latitudine)$/i, generate: () => String(faker.location.latitude()) },
-    { pattern: /^(longitude|lng|lon|l[aä]ngengrad|longitud|longitudine)$/i, generate: () => String(faker.location.longitude()) },
-    { pattern: /company|bedrijf|organi[sz]ation|unternehmen|firma|entreprise|soci[eé]t[eé]|empresa|azienda|societ[aà]/i, generate: () => faker.company.name() },
-    { pattern: /department|afdeling|abteilung|d[eé]partement|departamento|dipartimento|reparto/i, generate: () => faker.commerce.department() },
-    { pattern: /user_?name|login|benutzername|nom_?d_?utilisateur|nombre_?de_?usuario|nome_?utente/i, generate: () => faker.internet.username() },
-    { pattern: /password|wachtwoord|passwort|kennwort|mot_?de_?passe|contrase[nñ]a|parola_?d_?ordine/i, generate: () => faker.internet.password({ length: 12 }) },
-    { pattern: /avatar|profile_?image|photo|foto|profilbild/i,    generate: () => faker.image.avatar() },
-    { pattern: /ip_?address|ip$/i,                                 generate: () => faker.internet.ip() },
-    { pattern: /^(uuid|guid|external_?id|reference_?id)$/i,       generate: () => faker.string.uuid() },
-    { pattern: /^(token|api_?key|secret)$/i,                      generate: () => faker.string.alphanumeric(32) },
-    { pattern: /^(price|amount|bedrag|total|subtotal|preis|betrag|prix|montant|precio|importe|prezzo|importo)$/i, generate: () => faker.commerce.price() },
-    { pattern: /product_?name|artikel|produktname|nom_?du_?produit|nombre_?del_?producto|nome_?del_?prodotto/i, generate: () => faker.commerce.productName() },
-    { pattern: /^(iban)$/i,                                        generate: () => faker.finance.iban() },
-    { pattern: /^(bic|swift)$/i,                                   generate: () => faker.finance.bic() },
-    { pattern: /currency|w[aä]hrung|devise|moneda|valuta/i,        generate: () => faker.finance.currencyCode() },
-    { pattern: /account_?number|rekening|kontonummer|num[eé]ro_?de_?compte|n[uú]mero_?de_?cuenta|numero_?di_?conto/i, generate: () => faker.finance.accountNumber() },
-    { pattern: /^(description|omschrijving|summary|samenvatting|bio|about|beschreibung|zusammenfassung|r[eé]sum[eé]|descripci[oó]n|resumen|descrizione|riepilogo)$/i, generate: () => faker.lorem.sentence() },
-    { pattern: /^(note|notes|opmerking|remark|comment|toelichting|anmerkung|bemerkung|kommentar|remarque|commentaire|nota|comentario|observaci[oó]n|annotazione|commento)$/i, generate: () => faker.lorem.sentences(2) },
-    { pattern: /^(body|content|text|tekst|message|bericht|inhalt|nachricht|contenu|mensaje|contenido|contenuto|messaggio|testo)$/i, generate: () => faker.lorem.paragraph() },
-    { pattern: /^(subject|onderwerp|headline|heading|titel|betreff|[uü]berschrift|objet|sujet|asunto|oggetto|titolo)$/i, generate: () => faker.lorem.sentence({ min: 3, max: 6 }) },
-    { pattern: /^(label|tag|categor|etikett|[eé]tiquette|etiqueta|etichetta)/i, generate: () => faker.word.noun() },
-    { pattern: /^(color|colour|kleur|farbe|couleur|colou?r|colore)$/i, generate: () => faker.color.human() },
-    { pattern: /^(code|sku|barcode|article_?code|artikelcode|artikelnummer|c[oó]digo_?art[ií]culo|codice_?articolo)$/i, generate: () => faker.string.alphanumeric(8).toUpperCase() },
-    { pattern: /file_?name|bestandsnaam|dateiname|nom_?du_?fichier|nombre_?del_?archivo|nome_?del_?file/i, generate: () => faker.system.fileName() },
-    { pattern: /mime_?type|content_?type/i,                        generate: () => faker.system.mimeType() },
-    { pattern: /file_?path|directory|dateipfad|verzeichnis|chemin|ruta|percorso/i, generate: () => faker.system.filePath() },
-    { pattern: /extension|file_?ext/i,                             generate: () => faker.system.fileExt() },
-];
-
-function fakerStringForField(fieldName: string): string {
-    for (const { pattern, generate } of STRING_FIELD_PATTERNS) {
-        if (pattern.test(fieldName)) return generate();
-    }
-    if (/name/i.test(fieldName)) return faker.person.fullName();
-    return `${fieldName}_${faker.string.alphanumeric(6)}`;
-}
-
-// ─── Date/time field patterns ───────────────────────────────────────────────
-// Values stay relative to [%CurrentDateTime%] so generated tests keep making
-// sense as time passes, instead of drifting past a hardcoded date.
-
-function offset(fn: "addYears" | "addDays" | "addHours", min: number, max: number): string {
-    return `${fn}([%CurrentDateTime%], ${faker.number.int({ min, max })})`;
-}
-
-// EN + NL + DE + FR + ES + IT. Appointment-like names come before end-date
-// names so German "Termin" is not caught by French "terminé".
-const DATETIME_FIELD_PATTERNS: Array<{ pattern: RegExp; generate: () => string }> = [
-    { pattern: /birth|dob$|geboorte|geburt|naissance|nacimiento|nascita/i,
-      generate: () => offset("addYears", -80, -18) },
-    { pattern: /appoint|schedul|meeting|planned|planning|afspraak|gepland|termin$|rendez|cita$|appuntamento|deliver|levering|liefer|livraison|entrega|consegna/i,
-      generate: () => offset("addDays", 1, 60) },
-    { pattern: /expir|due|deadline|valid_?until|vervaldatum|verloop|verfall|f[aä]llig|[eé]ch[eé]ance|vencimiento|scadenza/i,
-      generate: () => offset("addDays", 1, 365) },
-    { pattern: /modif|chang|updat|gewijzigd|bijgewerkt|[aä]nder|aktualis|cambio|aggiorn|last_?login|last_?seen|laatste|letzte|dernier/i,
-      generate: () => offset("addHours", -72, -1) },
-    { pattern: /creat|registr|registered|aangemaakt|erstell|angelegt|cr[eé]ation|creaci[oó]n|creazione/i,
-      generate: () => offset("addDays", -365, -1) },
-    { pattern: /^(end|closed?|complet|finish)|einddatum|afgerond|abschluss|^ende|termina|termin[eé]/i,
-      generate: () => offset("addDays", -30, 0) },
-    { pattern: /^(start|begin)|startdat|ingangsdatum|^beginn|d[eé]but|inicio|inizio/i,
-      generate: () => offset("addDays", -30, 30) },
-];
-
-function randomDateTimeExpression(fieldName: string): string {
-    for (const { pattern, generate } of DATETIME_FIELD_PATTERNS) {
-        if (pattern.test(fieldName)) return generate();
-    }
-    return offset("addDays", -365, 365);
-}
-
-function escapeMendixString(value: string): string {
-    return value.replace(/'/g, "''");
 }
 
 // ─── Enumeration value cache ────────────────────────────────────────────────
@@ -1131,46 +1491,3 @@ async function preloadEnumValues(
     }));
 }
 
-function randomValueExpression(attr: { name: string; typeName: string; enumerationName?: string }): string | null {
-    switch (attr.typeName) {
-        case "DomainModels$StringAttributeType":
-            return `'${escapeMendixString(fakerStringForField(attr.name))}'`;
-        case "DomainModels$IntegerAttributeType":
-        case "DomainModels$LongAttributeType":
-            return String(faker.number.int({ min: 1, max: 99999 }));
-        case "DomainModels$AutoNumberAttributeType":
-            return null;
-        case "DomainModels$DecimalAttributeType":
-            return faker.number.float({ min: 0.01, max: 9999.99, fractionDigits: 2 }).toFixed(2);
-        case "DomainModels$BooleanAttributeType":
-            return String(faker.datatype.boolean());
-        case "DomainModels$DateTimeAttributeType":
-            return randomDateTimeExpression(attr.name);
-        case "DomainModels$HashedStringAttributeType":
-            return `'${escapeMendixString(faker.internet.password({ length: 12 }))}'`;
-        case "DomainModels$EnumerationAttributeType": {
-            if (attr.enumerationName) {
-                const values = enumValueCache[attr.enumerationName];
-                if (values && values.length > 0) {
-                    return values[Math.floor(Math.random() * values.length)];
-                }
-            }
-            return null;
-        }
-        case "DomainModels$BinaryAttributeType":
-            return null;
-        default:
-            return null;
-    }
-}
-
-function randomPrimitiveExpression(kind: string, fieldName = ""): string {
-    switch (kind) {
-        case "Boolean":  return String(faker.datatype.boolean());
-        case "Integer":  return String(faker.number.int({ min: 1, max: 99999 }));
-        case "Decimal":  return faker.number.float({ min: 0.01, max: 9999.99, fractionDigits: 2 }).toFixed(2);
-        case "String":   return `'${escapeMendixString(faker.lorem.word())}'`;
-        case "DateTime": return randomDateTimeExpression(fieldName);
-        default:         return "''";
-    }
-}

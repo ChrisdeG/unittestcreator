@@ -38,7 +38,7 @@ export const component: IComponent = {
                     pendingPreview = null;
                 }
             } else if (msg.type === "createMicroflows") {
-                const unitTestingModule = await studioPro.app.model.projects.getModule("UnitTesting");
+                const unitTestingModule = await studioPro.app.model.modules.getModule("UnitTesting");
                 if (!unitTestingModule) {
                     await studioPro.ui.messageBoxes.show(
                         "warning",
@@ -47,10 +47,19 @@ export const component: IComponent = {
                     await studioPro.ui.messagePassing.sendMessage<MainToUiMessage, void>({ type: "operationComplete", success: false });
                     return;
                 }
-                await handleOperation(
-                    () => buildMicroflows(studioPro, msg.data),
-                    "Failed to create microflows"
-                );
+                try {
+                    const result = await buildMicroflows(studioPro, msg.data);
+                    await studioPro.ui.messagePassing.sendMessage<MainToUiMessage, void>({
+                        type: "operationComplete",
+                        success: true,
+                        createdUtId: result.id,
+                        createdUtName: result.name,
+                    });
+                } catch (error) {
+                    const text = error instanceof Error ? error.message : String(error);
+                    await studioPro.ui.messageBoxes.show("error", `Failed to create microflows: ${text}`);
+                    await studioPro.ui.messagePassing.sendMessage<MainToUiMessage, void>({ type: "operationComplete", success: false });
+                }
             } else if (msg.type === "saveExisting") {
                 await handleOperation(
                     () => saveExistingUtMicroflow(studioPro, msg.data),
