@@ -3,7 +3,7 @@ import {copyToAppPlugin, copyManifestPlugin, commonConfig} from "./build.helpers
 import parseArgs from "minimist"
 
 const outDir = `dist/unittestcreator`
-const appDir = "C:\\Users\\chris\\Mendix\\ExtensionUnitTestApp"
+const appDir = "C:\\Users\\chris\\Mendix\\ExtensionUnitTestApp1116"
 const extensionDirectoryName = "extensions"
 
 const entryPoints = [

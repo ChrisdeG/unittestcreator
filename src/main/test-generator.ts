@@ -858,9 +858,8 @@ function cleanupDefaults(mf: LoadedMicroflow) {
 }
 
 async function act(api: MicroflowsApi, mf: LoadedMicroflow, action: any, x: number) {
-    const a = await api.createElement<Microflows.ActionActivity>("Microflows$ActionActivity", {});
+    const a = await api.createElement<Microflows.ActionActivity>("Microflows$ActionActivity", { x, y: Y });
     a.action = action;
-    a.relativeMiddlePoint = { x, y: Y };
     a.size = ACTIVITY_SIZE;
     a.autoGenerateCaption = true;
     mf.objectCollection.objects.push(a);
@@ -869,16 +868,15 @@ async function act(api: MicroflowsApi, mf: LoadedMicroflow, action: any, x: numb
 
 async function flow(api: MicroflowsApi, mf: LoadedMicroflow, origin: { $ID: string }, dest: { $ID: string }) {
     const sf = await api.createElement<Microflows.SequenceFlow>("Microflows$SequenceFlow", {
-        originConnectionIndex: 1, originId: origin.$ID,
-        destinationConnectionIndex: 3, destinationId: dest.$ID,
+        originConnectionSide: "Right", originId: origin.$ID,
+        destinationConnectionSide: "Left", destinationId: dest.$ID,
     });
     mf.flows.push(sf);
     return sf;
 }
 
 async function end(api: MicroflowsApi, mf: LoadedMicroflow, x: number, returnValue: string) {
-    const e = await api.createElement<Microflows.EndEvent>("Microflows$EndEvent", {});
-    e.relativeMiddlePoint = { x, y: Y };
+    const e = await api.createElement<Microflows.EndEvent>("Microflows$EndEvent", { x, y: Y });
     e.returnValue = returnValue;
     mf.objectCollection.objects.push(e);
     return e;
@@ -923,14 +921,18 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
     // Primitives first: object/list attribute expressions may reference these variables
     for (const prim of data.primitives) {
         x.val += STEP;
-        const cva = await api.createElement<Microflows.CreateVariableAction>("Microflows$CreateVariableAction", {});
-        cva.variableName = prim.variableName;
-        cva.initialValue = prim.value;
-        const vt = await api.createElement<DataTypes.DataType>(kindToDataType(prim.kind) as DataTypes.DataType["$Type"], {});
+        const creationVarType = kindToCreationVarType(prim.kind);
+        const cva = await api.createElement<Microflows.CreateVariableAction>("Microflows$CreateVariableAction", {
+            variableName: prim.variableName,
+            initialValue: prim.value ?? undefined,
+            variableType: creationVarType,
+        });
         if (prim.kind === "Enumeration" && prim.enumerationName) {
-            (vt as any).enumeration = prim.enumerationName;
+            const enumType = await api.createElement<DataTypes.EnumerationType>("DataTypes$EnumerationType", {
+                enumeration: prim.enumerationName,
+            });
+            cva.variableType = enumType;
         }
-        cva.variableType = vt;
         const va = await act(api, mf, cva, x.val);
         await flow(api, mf, prev.ref, va);
         prev.ref = va;
@@ -992,10 +994,13 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
 
     // Annotation left-aligned above the first action showing which microflow is asserted
     const callCaption = `Asserting microflow: ${data.sourceMfQualifiedName}`;
-    const callAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: callCaption });
     const callAnnotationWidth = Math.max(200, callCaption.length * 7);
     const firstActionLeft = (START_X + STEP) - ACTIVITY_SIZE.width / 2;
-    callAnnotation.relativeMiddlePoint = { x: firstActionLeft + callAnnotationWidth / 2, y: Y - 100 };
+    const callAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {
+        caption: callCaption,
+        x: firstActionLeft + callAnnotationWidth / 2,
+        y: Y - 100,
+    });
     callAnnotation.size = { width: callAnnotationWidth, height: 40 };
     mf.objectCollection.objects.push(callAnnotation);
 
@@ -1017,8 +1022,7 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
         jaCall.useReturnVariable = true;
         jaCall.outputVariableName = `ErrorList_${obj.entityName}`;
 
-        const jaActivity = await api.createElement<Microflows.ActionActivity>("Microflows$ActionActivity", {});
-        jaActivity.relativeMiddlePoint = { x: x.val, y: Y };
+        const jaActivity = await api.createElement<Microflows.ActionActivity>("Microflows$ActionActivity", { x: x.val, y: Y });
         jaActivity.size = ACTIVITY_SIZE;
         jaActivity.action = jaCall;
         jaActivity.autoGenerateCaption = true;
@@ -1087,19 +1091,25 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
         prev.ref = assertAct;
 
         const caption = `Assert ${ai + 1}: ${assertion.expression}`;
-        const annotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption });
         const annotationWidth = Math.max(200, caption.length * 7);
-        annotation.relativeMiddlePoint = { x: x.val, y: Y - 100 };
+        const annotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {
+            caption,
+            x: x.val,
+            y: Y - 100,
+        });
         annotation.size = { width: annotationWidth, height: 40 };
         mf.objectCollection.objects.push(annotation);
     }
 
     // Gherkin annotation (top-left, if provided)
     if (data.gherkinText.trim()) {
-        const gherkinAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: data.gherkinText.trim() });
-        const lines = data.gherkinText.trim().split("\n").length;
-        gherkinAnnotation.relativeMiddlePoint = { x: START_X + STEP, y: Y - 120 - (lines * 8) };
-        gherkinAnnotation.size = { width: 350, height: Math.max(60, lines * 16 + 20) };
+        const gherkinLines = data.gherkinText.trim().split("\n").length;
+        const gherkinAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {
+            caption: data.gherkinText.trim(),
+            x: START_X + STEP,
+            y: Y - 120 - (gherkinLines * 8),
+        });
+        gherkinAnnotation.size = { width: 350, height: Math.max(60, gherkinLines * 16 + 20) };
         mf.objectCollection.objects.push(gherkinAnnotation);
     }
 
@@ -1107,8 +1117,11 @@ async function buildUtMicroflow(api: MicroflowsApi, mf: LoadedMicroflow, data: T
     const fakerMeta = collectFakerConfigs(data);
     if (fakerMeta) {
         const metaCaption = `__FAKER_CONFIG__${JSON.stringify(fakerMeta)}`;
-        const metaAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", { caption: metaCaption });
-        metaAnnotation.relativeMiddlePoint = { x: x.val + STEP, y: Y + 200 };
+        const metaAnnotation = await api.createElement<Microflows.Annotation>("Microflows$Annotation", {
+            caption: metaCaption,
+            x: x.val + STEP,
+            y: Y + 200,
+        });
         metaAnnotation.size = { width: 10, height: 10 };
         mf.objectCollection.objects.push(metaAnnotation);
     }
@@ -1429,6 +1442,19 @@ function kindToDataType(kind: string): string {
         "Enumeration": "DataTypes$EnumerationType",
     };
     return map[kind] ?? "DataTypes$StringType";
+}
+
+type CreateVarType = NonNullable<NonNullable<Microflows.CreateVariableAction["$CreationOptions"]>["variableType"]>;
+
+function kindToCreationVarType(kind: string): CreateVarType {
+    const map: Record<string, CreateVarType> = {
+        "Boolean": "Boolean",
+        "Integer": "Integer",
+        "Decimal": "Decimal",
+        "String": "String",
+        "DateTime": "DateTime",
+    };
+    return map[kind] ?? "String";
 }
 
 function capitalize(s: string): string {

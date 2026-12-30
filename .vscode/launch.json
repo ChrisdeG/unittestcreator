@@ -6,7 +6,7 @@
             "type": "msedge",
             "useWebView": true,
             "runtimeExecutable": "C:\\Program Files\\Mendix\\11.6.8\\modeler\\studiopro.exe",
-            "runtimeArgs": ["C:\\Users\\chris\\Mendix\\ExtensionUnitTestApp\\ExtensionUnitTestApp.mpr", "--enable-extension-development", "--enable-web-extensions"],
+            "runtimeArgs": ["C:\\Users\\chris\\Mendix\\ExtensionUnitTestApp1116\\ExtensionUnitTestApp.mpr", "--enable-extension-development", "--enable-web-extensions"],
             "request": "launch",
             "webRoot": "${workspaceFolder}/dist/unittestcreator"
         }
